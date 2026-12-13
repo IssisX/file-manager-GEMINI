@@ -4,7 +4,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.database.sqlite.SQLiteDatabase
+import android.net.Uri
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsProvider
 import androidx.test.core.app.ApplicationProvider
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,6 +31,9 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.IOException
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.file.Files
@@ -68,12 +78,12 @@ class DriveOffloadTest {
                 expectedAccountId = req.account.id
             )
         }
-        DriveTransferService.documentClientFactory = { ctx, _, j ->
+        DriveTransferService.documentClientFactory = { ctx, _ ->
             DocumentOffload(
-                journal = j,
                 transport = DocumentOffload.ContentResolverTransport(ctx.applicationContext)
             )
         }
+        TestFsDocumentsProvider.reset()
         journal.close()
         context.deleteDatabase(dbName)
         context.deleteDatabase("drive_offload.db")
@@ -687,41 +697,306 @@ class DriveOffloadTest {
         }
     }
 
+    private fun setupTestDocumentsProvider(backingRoot: File) {
+        TestFsDocumentsProvider.reset()
+        TestFsDocumentsProvider.backingRoot = backingRoot.canonicalFile
+        val info = android.content.pm.ProviderInfo().apply {
+            authority = TEST_DOC_AUTHORITY
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(TestFsDocumentsProvider::class.java).create(info)
+    }
+
     @Test
-    fun documentOffloadVerifiesSha256ReadBackAndProtectsOriginalsOnRemoval() {
-        val cameraClip = createFile("DCIM/Camera/20230919_210744.mp4", ByteArray(420 * 1024) { (it * 23).toByte() })
-        val secondClip = createFile("DCIM/Camera/tampered_dest.mp4", "important video bytes".repeat(300).toByteArray())
+    fun documentOffloadRejectsSameFolderSourceAndSelfTargetWithoutOverwritingOrDeleting() {
+        val originalBytes = "irreplaceable camera clip payload".repeat(120).toByteArray()
+        val source = createFile("DCIM/Camera/clip.mp4", originalBytes)
+        // Mount provider directly over `root` so DCIM/Camera in the provider is the physical source folder.
+        setupTestDocumentsProvider(root)
 
-        val memDocTransport = InMemoryDocumentTransport()
-        val uri1 = android.net.Uri.parse("content://com.google.android.apps.docs.storage/document/acc%3D1%3Bdoc%3Dclip1")
-        val uri2 = android.net.Uri.parse("content://com.google.android.apps.docs.storage/document/acc%3D1%3Bdoc%3Dclip2")
+        val docOffload = DocumentOffload(
+            transport = DocumentOffload.ContentResolverTransport(context),
+            storageAllowed = { true }
+        )
 
-        DriveTransferService.documentClientFactory = { _, _, serviceJournal ->
+        // 1. Tree target pointing to the source file's own directory (`DCIM/Camera`).
+        val sameFolderTreeUri = DocumentsContract.buildTreeDocumentUri(TEST_DOC_AUTHORITY, "root/DCIM/Camera")
+        val treeResult = docOffload.transferBatch(
+            root = root,
+            items = listOf(source),
+            targets = DocumentOffload.TargetSpec(treeUri = sameFolderTreeUri, mirrorFolders = false)
+        )
+        assertEquals("Tree result: ${treeResult.failures}", 0, treeResult.verified)
+        assertEquals(1, treeResult.failed)
+        assertTrue("Source file must not be deleted", source.file.exists())
+        assertArrayEquals("Source file bytes must not be truncated or altered", originalBytes, source.file.readBytes())
+        assertEquals(0, TestFsDocumentsProvider.deleteCalls.get())
+
+        // 2. Explicit per-file URI resolving to the exact same physical source file (`Os.fstat` / FD match).
+        val selfDocUri = DocumentsContract.buildDocumentUri(TEST_DOC_AUTHORITY, "root/DCIM/Camera/clip.mp4")
+        val directResult = docOffload.transferBatch(
+            root = root,
+            items = listOf(source),
+            targets = DocumentOffload.TargetSpec(perFileUris = mapOf(source.path to selfDocUri))
+        )
+        assertEquals(0, directResult.verified)
+        assertEquals(1, directResult.failed)
+        assertTrue(
+            "Expected self-target rejection, got: ${directResult.failures}",
+            directResult.failures.single().message.contains("source file", ignoreCase = true)
+        )
+        assertTrue("Source file must remain intact after self-URI rejection", source.file.exists())
+        assertArrayEquals(originalBytes, source.file.readBytes())
+        assertEquals(0, TestFsDocumentsProvider.deleteCalls.get())
+    }
+
+    @Test
+    fun documentOffloadRefusesExistingDestinationAndPreservesPreexistingBytes() {
+        val sourceBytes = "new local version of report".toByteArray()
+        val existingDestBytes = "preexisting destination document that must never be overwritten".toByteArray()
+        val source = createFile("Documents/report.pdf", sourceBytes)
+
+        val providerDir = File(root, "_saf_dest").apply { mkdirs() }
+        val preexistingFlat = File(providerDir, "report.pdf").apply { writeBytes(existingDestBytes) }
+        val preexistingMirrored = File(providerDir, "mirrored/Documents/report.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(existingDestBytes)
+        }
+        setupTestDocumentsProvider(providerDir)
+
+        val docOffload = DocumentOffload(
+            transport = DocumentOffload.ContentResolverTransport(context),
+            storageAllowed = { true }
+        )
+
+        // Flat tree copy into folder that already has `report.pdf`.
+        val rootTreeUri = DocumentsContract.buildTreeDocumentUri(TEST_DOC_AUTHORITY, "root")
+        val flatRes = docOffload.transferBatch(
+            root = root,
+            items = listOf(source),
+            targets = DocumentOffload.TargetSpec(treeUri = rootTreeUri, mirrorFolders = false)
+        )
+        assertEquals(0, flatRes.verified)
+        assertEquals(1, flatRes.failed)
+        assertTrue(
+            "Expected already-exists failure, got: ${flatRes.failures}",
+            flatRes.failures.single().message.contains("already exists", ignoreCase = true)
+        )
+        assertTrue(preexistingFlat.exists())
+        assertArrayEquals("Preexisting destination must not be overwritten or deleted", existingDestBytes, preexistingFlat.readBytes())
+        assertArrayEquals(sourceBytes, source.file.readBytes())
+
+        // Mirrored tree copy into folder where `Documents/report.pdf` already exists.
+        val mirroredTreeUri = DocumentsContract.buildTreeDocumentUri(TEST_DOC_AUTHORITY, "root/mirrored")
+        val mirrorRes = docOffload.transferBatch(
+            root = root,
+            items = listOf(source),
+            targets = DocumentOffload.TargetSpec(treeUri = mirroredTreeUri, mirrorFolders = true)
+        )
+        assertEquals(0, mirrorRes.verified)
+        assertEquals(1, mirrorRes.failed)
+        assertTrue(preexistingMirrored.exists())
+        assertArrayEquals(existingDestBytes, preexistingMirrored.readBytes())
+
+        // Explicit per-file URI pointing to an existing populated document must also refuse overwrite and never delete it.
+        val existingDocUri = DocumentsContract.buildDocumentUri(TEST_DOC_AUTHORITY, "root/report.pdf")
+        val explicitRes = docOffload.transferBatch(
+            root = root,
+            items = listOf(source),
+            targets = DocumentOffload.TargetSpec(perFileUris = mapOf(source.path to existingDocUri))
+        )
+        assertEquals(0, explicitRes.verified)
+        assertEquals(1, explicitRes.failed)
+        assertTrue(preexistingFlat.exists())
+        assertArrayEquals(existingDestBytes, preexistingFlat.readBytes())
+        assertEquals(0, TestFsDocumentsProvider.deleteCalls.get())
+    }
+
+    @Test
+    fun documentOffloadHandlesFlatSameNameInputsWithoutClobberingFirstCopy() {
+        val bytesA = "first notes from folder A".toByteArray()
+        val bytesB = "second notes from folder B".toByteArray()
+        val itemA = createFile("Work/notes.txt", bytesA)
+        val itemB = createFile("Personal/notes.txt", bytesB)
+
+        val providerDir = File(root, "_saf_same_name").apply {
+            File(this, "flat").mkdirs()
+            File(this, "mirrored").mkdirs()
+        }
+        setupTestDocumentsProvider(providerDir)
+        val docOffload = DocumentOffload(
+            transport = DocumentOffload.ContentResolverTransport(context),
+            storageAllowed = { true }
+        )
+
+        // Flat mode (`mirrorFolders = false`): first succeeds, second collides and fails without clobbering or deleting first!
+        val flatTree = DocumentsContract.buildTreeDocumentUri(TEST_DOC_AUTHORITY, "root/flat")
+        val flatResult = docOffload.transferBatch(
+            root = root,
+            items = listOf(itemA, itemB),
+            targets = DocumentOffload.TargetSpec(treeUri = flatTree, mirrorFolders = false)
+        )
+        assertEquals("Flat failures: ${flatResult.failures}", 1, flatResult.verified)
+        assertEquals(1, flatResult.failed)
+        val savedFlat = File(providerDir, "flat/notes.txt")
+        assertTrue("First copied document must still exist", savedFlat.isFile)
+        assertArrayEquals("First copied document must retain itemA's bytes", bytesA, savedFlat.readBytes())
+        assertTrue(itemA.file.exists())
+        assertTrue(itemB.file.exists())
+
+        // Mirrored mode (`mirrorFolders = true`): both succeed in distinct subdirectories.
+        val mirroredTree = DocumentsContract.buildTreeDocumentUri(TEST_DOC_AUTHORITY, "root/mirrored")
+        val mirroredResult = docOffload.transferBatch(
+            root = root,
+            items = listOf(itemA, itemB),
+            targets = DocumentOffload.TargetSpec(treeUri = mirroredTree, mirrorFolders = true)
+        )
+        assertEquals("Mirrored failures: ${mirroredResult.failures}", 2, mirroredResult.verified)
+        assertEquals(0, mirroredResult.failed)
+        assertArrayEquals(bytesA, File(providerDir, "mirrored/Work/notes.txt").readBytes())
+        assertArrayEquals(bytesB, File(providerDir, "mirrored/Personal/notes.txt").readBytes())
+    }
+
+    @Test
+    fun documentOffloadInterruptedCopyCleansUpOnlyNewlyCreatedTarget() {
+        val largeBytes = ByteArray(650 * 1024) { (it * 19).toByte() }
+        val large = createFile("Movies/large.mp4", largeBytes)
+        val preexistingBytes = "preexisting sibling file".toByteArray()
+
+        val providerDir = File(root, "_saf_interrupt").apply { mkdirs() }
+        val preexisting = File(providerDir, "keep.txt").apply { writeBytes(preexistingBytes) }
+        setupTestDocumentsProvider(providerDir)
+        val treeUri = DocumentsContract.buildTreeDocumentUri(TEST_DOC_AUTHORITY, "root")
+
+        // Case A: Mid-stream provider write failure (after partial bytes hit disk).
+        TestFsDocumentsProvider.failWriteAfterBytes["large.mp4"] = 64 * 1024
+        val failingClient = DocumentOffload(
+            transport = DocumentOffload.ContentResolverTransport(context),
+            storageAllowed = { true }
+        )
+        val failedRes = failingClient.transferBatch(
+            root = root,
+            items = listOf(large),
+            targets = DocumentOffload.TargetSpec(treeUri = treeUri, mirrorFolders = false)
+        )
+        assertEquals(0, failedRes.verified)
+        assertEquals(1, failedRes.failed)
+        assertFalse("Newly created incomplete target must be deleted", File(providerDir, "large.mp4").exists())
+        assertTrue("Preexisting destination sibling must remain untouched", preexisting.exists())
+        assertArrayEquals(preexistingBytes, preexisting.readBytes())
+        assertArrayEquals("Local source must remain intact", largeBytes, large.file.readBytes())
+
+        // Case B: User cancellation mid-copy (after first 256 KiB chunk).
+        TestFsDocumentsProvider.failWriteAfterBytes.clear()
+        val cancellingClient = DocumentOffload(
+            transport = DocumentOffload.ContentResolverTransport(context),
+            storageAllowed = { true }
+        )
+        val cancelRes = cancellingClient.transferBatch(
+            root = root,
+            items = listOf(large),
+            targets = DocumentOffload.TargetSpec(treeUri = treeUri, mirrorFolders = false),
+            listener = object : DriveOffload.BatchListener {
+                override fun onItemProgress(
+                    index: Int,
+                    total: Int,
+                    item: Recovery.Item,
+                    itemSent: Long,
+                    itemTotal: Long,
+                    batchSent: Long,
+                    batchTotal: Long
+                ) {
+                    if (itemSent >= 256 * 1024) {
+                        cancellingClient.cancel()
+                    }
+                }
+            }
+        )
+        assertTrue(cancelRes.cancelled)
+        assertEquals(0, cancelRes.verified)
+        assertFalse("Cancelled partial target must be deleted", File(providerDir, "large.mp4").exists())
+        assertTrue(preexisting.exists())
+        assertArrayEquals(preexistingBytes, preexisting.readBytes())
+        assertArrayEquals(largeBytes, large.file.readBytes())
+    }
+
+    @Test
+    fun documentOffloadStaysCopyOnlyRejectsDuplicateUrisAndAccuratelyClassifiesProviders() {
+        // 1. Provider classification never labels local providers as Google Drive.
+        val localExt = DocumentOffload.classifyProvider(
+            Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload")
+        )
+        assertTrue(localExt.isLocalProvider)
+        assertFalse(localExt.isGoogleDriveProvider)
+        assertFalse(localExt.label.contains("Google Drive", ignoreCase = true))
+
+        val localDownloads = DocumentOffload.classifyProvider(
+            Uri.parse("content://com.android.providers.downloads.documents/document/42")
+        )
+        assertTrue(localDownloads.isLocalProvider)
+        assertFalse(localDownloads.isGoogleDriveProvider)
+
+        val driveSaf = DocumentOffload.classifyProvider(
+            Uri.parse("content://com.google.android.apps.docs.storage/document/acc%3D1%3Bdoc%3D99")
+        )
+        assertTrue(driveSaf.isGoogleDriveProvider)
+        assertFalse(driveSaf.isLocalProvider)
+        assertTrue(driveSaf.label.contains("copy-only", ignoreCase = true))
+
+        // 2. Duplicate explicit target URIs in a batch fail both colliding items without writing.
+        val clip1 = createFile("DCIM/Camera/a.mp4", "clip-A".repeat(100).toByteArray())
+        val clip2 = createFile("DCIM/Camera/b.mp4", "clip-B".repeat(100).toByteArray())
+        val providerDir = File(root, "_saf_service").apply { mkdirs() }
+        setupTestDocumentsProvider(providerDir)
+
+        val rootDocUri = DocumentsContract.buildDocumentUri(TEST_DOC_AUTHORITY, "root")
+        val sharedTargetUri = DocumentsContract.createDocument(
+            context.contentResolver,
+            rootDocUri,
+            "video/mp4",
+            "shared.mp4"
+        )!!
+        val docOffload = DocumentOffload(
+            transport = DocumentOffload.ContentResolverTransport(context),
+            storageAllowed = { true }
+        )
+        val dupResult = docOffload.transferBatch(
+            root = root,
+            items = listOf(clip1, clip2),
+            targets = DocumentOffload.TargetSpec(
+                perFileUris = mapOf(clip1.path to sharedTargetUri, clip2.path to sharedTargetUri)
+            )
+        )
+        assertEquals(0, dupResult.verified)
+        assertEquals(2, dupResult.failed)
+        assertEquals(0L, File(providerDir, "shared.mp4").length())
+
+        // 3. DriveTransferService runs picker copy via real ContentResolverTransport, suppresses delete prompts,
+        //    and NEVER records VERIFIED cloud receipts in OffloadJournal.
+        val uri1 = DocumentsContract.createDocument(context.contentResolver, rootDocUri, "video/mp4", "a_out.mp4")!!
+        val uri2 = DocumentsContract.createDocument(context.contentResolver, rootDocUri, "video/mp4", "b_out.mp4")!!
+        DriveTransferService.documentClientFactory = { ctx, _ ->
             DocumentOffload(
-                journal = serviceJournal,
-                transport = memDocTransport,
+                transport = DocumentOffload.ContentResolverTransport(ctx.applicationContext),
                 storageAllowed = { true }
             )
         }
-
-        val account = DriveOffload.Account(DocumentOffload.ACCOUNT_ID, DocumentOffload.providerLabel(uri1))
-        assertEquals("Google Drive (Android Picker)", account.email)
-
+        val copyAccount = DriveOffload.Account(DocumentOffload.COPY_ONLY_ACCOUNT_ID, DocumentOffload.providerLabel(uri1))
         val started = DriveTransferService.startBatch(
             context,
             DriveTransferService.JobRequest(
                 token = "",
-                account = account,
+                account = copyAccount,
                 root = root,
-                items = listOf(cameraClip, secondClip),
+                items = listOf(clip1, clip2),
                 mirrorFolders = false,
                 documentTargets = DocumentOffload.TargetSpec(
-                    perFileUris = mapOf(
-                        cameraClip.path to uri1,
-                        secondClip.path to uri2
-                    )
+                    perFileUris = mapOf(clip1.path to uri1, clip2.path to uri2)
                 ),
-                promptDeleteAfterVerify = true
+                promptDeleteAfterVerify = true // Even if caller passes true, service MUST force false for picker copies.
             )
         )
         assertTrue(started)
@@ -729,45 +1004,32 @@ class DriveOffloadTest {
         val controller = Robolectric.buildService(DriveTransferService::class.java, startIntent)
             .create()
             .startCommand(0, 1)
-
-        val deadline = System.currentTimeMillis() + 10_000L
-        while (DriveTransferService.isRunning() && System.currentTimeMillis() < deadline) {
-            Thread.sleep(20)
-        }
-        assertFalse(DriveTransferService.isRunning())
-        val finalState = DriveTransferService.state
-        assertTrue(finalState.promptDeleteAfterVerify)
-        assertEquals(2, finalState.lastResult!!.verified)
-        assertEquals(0, finalState.lastResult!!.failed)
-        assertTrue(cameraClip.file.exists())
-        assertTrue(secondClip.file.exists())
-        assertArrayEquals(cameraClip.file.readBytes(), memDocTransport.bytesAt(uri1))
-
-        val serviceJournal = OffloadJournal(context)
         try {
-            val docClient = DocumentOffload(serviceJournal, memDocTransport, storageAllowed = { true })
-            val entry1 = serviceJournal.findByFile(DocumentOffload.ACCOUNT_ID, cameraClip)!!
-            val entry2 = serviceJournal.findByFile(DocumentOffload.ACCOUNT_ID, secondClip)!!
-            assertTrue(DocumentOffload.isDocumentReceipt(entry1))
-
-            // Tampering with destination bytes on Drive/Provider must block local deletion and mark receipt failed.
-            memDocTransport.tamper(uri2, "corrupted remote payload".toByteArray())
-            try {
-                docClient.removeVerified(root, secondClip, entry2)
-                fail("Expected tampered destination stream to block local deletion")
-            } catch (e: DriveOffload.DriveException) {
-                assertEquals(DriveOffload.ErrorKind.REMOTE_INVALID, e.kind)
-                assertTrue("Original local file must remain untouched", secondClip.file.exists())
-                val downgraded = serviceJournal.findByFile(DocumentOffload.ACCOUNT_ID, secondClip)!!
-                assertFalse(downgraded.verified)
+            val deadline = System.currentTimeMillis() + 10_000L
+            while (DriveTransferService.isRunning() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
             }
+            assertFalse(DriveTransferService.isRunning())
+            val finalState = DriveTransferService.state
+            assertTrue(finalState.isPickerCopy)
+            assertFalse("Picker copy must never prompt post-copy local deletion", finalState.promptDeleteAfterVerify)
+            assertEquals(2, finalState.lastResult!!.verified)
+            assertEquals(0, finalState.lastResult!!.failed)
+            assertArrayEquals(clip1.file.readBytes(), File(providerDir, "a_out.mp4").readBytes())
+            assertArrayEquals(clip2.file.readBytes(), File(providerDir, "b_out.mp4").readBytes())
+            assertTrue(clip1.file.exists())
+            assertTrue(clip2.file.exists())
 
-            // Untampered destination + unchanged local SHA-256 allows verified local deletion.
-            val change = docClient.removeVerified(root, cameraClip, entry1)
-            assertEquals(cameraClip.path, change.source.path)
-            assertFalse("Verified local original should be deleted", cameraClip.file.exists())
+            val serviceJournal = OffloadJournal(context)
+            try {
+                assertTrue(
+                    "Provider stream read-back must never write VERIFIED offload receipts",
+                    serviceJournal.allReceipts().isEmpty()
+                )
+            } finally {
+                serviceJournal.close()
+            }
         } finally {
-            serviceJournal.close()
             controller.destroy()
         }
     }
@@ -819,43 +1081,197 @@ class DriveOffloadTest {
         }
     }
 
-    private class InMemoryDocumentTransport : DocumentOffload.DocumentTransport {
-        private val blobs = ConcurrentHashMap<String, ByteArray>()
+    companion object {
+        private const val TEST_DOC_AUTHORITY = "com.issisx.filemanager.testdocs"
+    }
 
-        fun bytesAt(uri: android.net.Uri): ByteArray = blobs.getValue(uri.toString())
+    /**
+     * Real [DocumentsProvider] backed by a temporary directory on disk so tests exercise Android's
+     * actual [android.content.ContentResolver] + [DocumentsContract] URI, cursor, FD stat, create,
+     * and delete contracts under Robolectric.
+     */
+    class TestFsDocumentsProvider : DocumentsProvider() {
+        companion object {
+            @Volatile lateinit var backingRoot: File
+            val failWriteAfterBytes = ConcurrentHashMap<String, Int>()
+            val deleteCalls = AtomicInteger(0)
 
-        fun tamper(uri: android.net.Uri, newBytes: ByteArray) {
-            blobs[uri.toString()] = newBytes
-        }
+            private val DEFAULT_ROOT_PROJECTION = arrayOf(
+                DocumentsContract.Root.COLUMN_ROOT_ID,
+                DocumentsContract.Root.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Root.COLUMN_TITLE,
+                DocumentsContract.Root.COLUMN_FLAGS
+            )
+            private val DEFAULT_DOC_PROJECTION = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_FLAGS
+            )
 
-        override fun openOutput(uri: android.net.Uri): java.io.OutputStream {
-            return object : ByteArrayOutputStream() {
-                override fun close() {
-                    super.close()
-                    blobs[uri.toString()] = toByteArray()
-                }
+            fun reset() {
+                failWriteAfterBytes.clear()
+                deleteCalls.set(0)
             }
         }
 
-        override fun openInput(uri: android.net.Uri): java.io.InputStream {
-            val data = blobs[uri.toString()] ?: throw java.io.IOException("Missing URI $uri")
-            return data.inputStream()
+        override fun onCreate(): Boolean = true
+
+        private fun fileForDocId(docId: String): File {
+            val base = backingRoot.canonicalFile
+            val rel = when {
+                docId == "root" -> ""
+                docId.startsWith("root/") -> docId.removePrefix("root/")
+                else -> throw SecurityException("Unknown document ID prefix: $docId")
+            }
+            val target = if (rel.isEmpty()) base else File(base, rel).canonicalFile
+            if (target.path != base.path && !target.path.startsWith(base.path + File.separator)) {
+                throw SecurityException("Document ID escapes provider root: $docId")
+            }
+            return target
         }
 
-        override fun resolveInTree(
-            treeUri: android.net.Uri,
-            relativePath: String,
-            mimeType: String,
-            mirrorFolders: Boolean
-        ): android.net.Uri {
-            val key = if (mirrorFolders) relativePath else relativePath.substringAfterLast('/')
-            return android.net.Uri.parse("$treeUri/${android.net.Uri.encode(key)}")
+        private fun docIdForFile(file: File): String {
+            val base = backingRoot.canonicalFile.path
+            val target = file.canonicalFile.path
+            return if (target == base) "root" else "root/" + target.removePrefix(base + File.separator).replace(File.separatorChar, '/')
         }
 
-        override fun exists(uri: android.net.Uri): Boolean = blobs.containsKey(uri.toString())
+        override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
+            return try {
+                val parent = fileForDocId(parentDocumentId)
+                val child = fileForDocId(documentId)
+                child.path == parent.path || child.path.startsWith(parent.path + File.separator)
+            } catch (_: Exception) {
+                false
+            }
+        }
 
-        override fun deleteIncomplete(uri: android.net.Uri) {
-            blobs.remove(uri.toString())
+        override fun queryRoots(projection: Array<out String>?): Cursor {
+            val c = MatrixCursor(projection ?: DEFAULT_ROOT_PROJECTION)
+            c.newRow()
+                .add(DocumentsContract.Root.COLUMN_ROOT_ID, "test-root")
+                .add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, "root")
+                .add(DocumentsContract.Root.COLUMN_TITLE, "Test SAF Storage")
+                .add(DocumentsContract.Root.COLUMN_FLAGS, DocumentsContract.Root.FLAG_SUPPORTS_CREATE or DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD)
+            return c
+        }
+
+        override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+            val file = fileForDocId(documentId)
+            if (!file.exists()) throw FileNotFoundException("No document for $documentId")
+            val c = MatrixCursor(projection ?: DEFAULT_DOC_PROJECTION)
+            includeFile(c, file)
+            return c
+        }
+
+        override fun queryChildDocuments(
+            parentDocumentId: String,
+            projection: Array<out String>?,
+            sortOrder: String?
+        ): Cursor {
+            val parent = fileForDocId(parentDocumentId)
+            if (!parent.isDirectory) throw FileNotFoundException("Not a directory: $parentDocumentId")
+            val c = MatrixCursor(projection ?: DEFAULT_DOC_PROJECTION)
+            parent.listFiles()?.sortedBy { it.name }?.forEach { child -> includeFile(c, child) }
+            return c
+        }
+
+        override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+            val parent = fileForDocId(parentDocumentId)
+            if (!parent.isDirectory) throw FileNotFoundException("Parent not directory: $parentDocumentId")
+            var target = File(parent, displayName)
+            // Mirror real Android FileSystemProvider behavior: auto-suffix on collision if caller failed to pre-check.
+            var suffix = 1
+            while (target.exists()) {
+                val stem = displayName.substringBeforeLast('.', displayName)
+                val ext = displayName.substringAfterLast('.', "")
+                val alt = if (ext.isEmpty() || stem == displayName) "$displayName ($suffix)" else "$stem ($suffix).$ext"
+                target = File(parent, alt)
+                suffix++
+            }
+            if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                if (!target.mkdir()) throw IOException("Failed to mkdir $target")
+            } else {
+                if (!target.createNewFile()) throw IOException("Failed to createNewFile $target")
+            }
+            return docIdForFile(target)
+        }
+
+        override fun deleteDocument(documentId: String) {
+            deleteCalls.incrementAndGet()
+            val file = fileForDocId(documentId)
+            if (!file.exists() || !file.deleteRecursively()) {
+                throw FileNotFoundException("Failed to delete $documentId")
+            }
+        }
+
+        override fun openDocument(
+            documentId: String,
+            mode: String,
+            signal: CancellationSignal?
+        ): ParcelFileDescriptor {
+            val file = fileForDocId(documentId)
+            if (!file.exists()) throw FileNotFoundException("Missing $documentId")
+            val failCap = if (mode.contains('w')) failWriteAfterBytes[file.name] else null
+            if (failCap != null) {
+                val pipe = ParcelFileDescriptor.createReliablePipe()
+                val readSide = pipe[0]
+                val writeSide = pipe[1]
+                Thread {
+                    var total = 0
+                    try {
+                        ParcelFileDescriptor.AutoCloseInputStream(readSide).use { input ->
+                            FileOutputStream(file).use { fos ->
+                                val buf = ByteArray(16 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    val allowed = (failCap - total).coerceAtLeast(0)
+                                    if (allowed > 0) {
+                                        fos.write(buf, 0, minOf(n, allowed))
+                                        fos.flush()
+                                    }
+                                    total += n
+                                    if (total >= failCap) {
+                                        try {
+                                            readSide.closeWithError("Simulated provider write drop after $failCap bytes")
+                                        } catch (_: Exception) {}
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }.start()
+                return writeSide
+            }
+            return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode))
+        }
+
+        private fun includeFile(cursor: MatrixCursor, file: File) {
+            val docId = docIdForFile(file)
+            val mime = if (file.isDirectory) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream"
+            val flags = if (file.isDirectory) {
+                DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE or DocumentsContract.Document.FLAG_SUPPORTS_DELETE
+            } else {
+                DocumentsContract.Document.FLAG_SUPPORTS_WRITE or DocumentsContract.Document.FLAG_SUPPORTS_DELETE
+            }
+            val row = cursor.newRow()
+            for (col in cursor.columnNames) {
+                when (col) {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID -> row.add(docId)
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME -> row.add(if (docId == "root") "root" else file.name)
+                    DocumentsContract.Document.COLUMN_MIME_TYPE -> row.add(mime)
+                    DocumentsContract.Document.COLUMN_SIZE -> row.add(if (file.isFile) file.length() else 0L)
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED -> row.add(file.lastModified())
+                    DocumentsContract.Document.COLUMN_FLAGS -> row.add(flags)
+                    else -> row.add(null)
+                }
+            }
         }
     }
 

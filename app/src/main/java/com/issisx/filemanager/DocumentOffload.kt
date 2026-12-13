@@ -3,8 +3,10 @@ package com.issisx.filemanager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.system.Os
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.IOException
@@ -15,49 +17,69 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Zero-Cloud-Console-setup verified offload through Android's Storage Access Framework
- * (Google Drive Android DocumentProvider via ACTION_CREATE_DOCUMENT, or external/cloud
- * folder providers via ACTION_OPEN_DOCUMENT_TREE).
+ * Copy-only export through Android's Storage Access Framework (`ACTION_CREATE_DOCUMENT`
+ * or `ACTION_OPEN_DOCUMENT_TREE`).
  *
- * Guarantees:
- * - Never deletes local originals during transfer.
- * - Computes local SHA-256 while streaming, then reads back the destination Uri stream
- *   to verify exact byte length and SHA-256 integrity before marking a receipt VERIFIED.
- * - Re-verifies both local SHA-256 and remote Uri readability/SHA-256 before any
- *   explicitly approved local original deletion.
+ * Safety & Durability Rules:
+ * - Never overwrites or reuses an existing document in a destination tree.
+ * - Rejects duplicate destination URIs within a batch and destinations resolving to the source file.
+ * - Cleans up an incomplete target document ONLY if it was newly created by this attempt.
+ * - Never writes `VERIFIED` cloud-offload receipts or enables local original removal: Android SAF
+ *   providers may return cached/staged bytes before network upload completes. Authoritative cloud
+ *   verification and verified local deletion remain exclusive to Direct Google Drive API (`DriveOffload`).
  */
 class DocumentOffload(
-    private val journal: OffloadJournal,
     private val transport: DocumentTransport,
     private val storageAllowed: () -> Boolean = { Environment.isExternalStorageManager() }
 ) {
     private val cancelled = AtomicBoolean(false)
 
-    companion object {
-        const val ACCOUNT_ID = "android_document_picker"
-        private const val BUF_SIZE = 256 * 1024
+    data class ProviderInfo(
+        val label: String,
+        val isGoogleDriveProvider: Boolean,
+        val isLocalProvider: Boolean
+    )
 
-        fun isDocumentReceipt(entry: OffloadJournal.Entry): Boolean =
-            entry.account == ACCOUNT_ID || entry.remote.startsWith("content://")
+    companion object {
+        const val COPY_ONLY_ACCOUNT_ID = "saf_copy_only"
+        private const val BUF_SIZE = 256 * 1024
 
         fun mimeTypeFor(file: File): String {
             val ext = file.extension.lowercase(Locale.ROOT)
             return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
         }
 
-        fun providerLabel(uri: Uri): String {
+        fun classifyProvider(uri: Uri?): ProviderInfo {
+            if (uri == null) {
+                return ProviderInfo("Android Document Picker (copy-only)", isGoogleDriveProvider = false, isLocalProvider = false)
+            }
+            val scheme = uri.scheme.orEmpty().lowercase(Locale.ROOT)
             val auth = uri.authority.orEmpty().lowercase(Locale.ROOT)
             return when {
-                auth.contains("com.google.android.apps.docs") -> "Google Drive (Android Picker)"
-                auth.contains("com.microsoft.skydrive") -> "OneDrive (Android Picker)"
-                auth.contains("com.dropbox") -> "Dropbox (Android Picker)"
-                auth.contains("nextcloud") -> "Nextcloud (Android Picker)"
-                auth.contains("com.android.externalstorage") -> "External / Device Storage"
-                auth.contains("com.android.providers.downloads") -> "Downloads Storage"
-                auth.isNotBlank() -> "Document Provider ($auth)"
-                else -> "Android Document Picker"
+                scheme == "file" ||
+                    auth == "com.android.externalstorage.documents" ||
+                    auth.startsWith("com.android.externalstorage") ->
+                    ProviderInfo("Device Shared Storage (local · copy-only)", isGoogleDriveProvider = false, isLocalProvider = true)
+                auth.startsWith("com.android.providers.downloads") ->
+                    ProviderInfo("Device Downloads (local · copy-only)", isGoogleDriveProvider = false, isLocalProvider = true)
+                auth.startsWith("com.android.providers.media") ->
+                    ProviderInfo("Device Media Provider (local · copy-only)", isGoogleDriveProvider = false, isLocalProvider = true)
+                auth.startsWith("com.google.android.apps.docs") ->
+                    ProviderInfo("Google Drive Provider (staged · copy-only)", isGoogleDriveProvider = true, isLocalProvider = false)
+                auth.contains("com.microsoft.skydrive") ->
+                    ProviderInfo("OneDrive Provider (staged · copy-only)", isGoogleDriveProvider = false, isLocalProvider = false)
+                auth.contains("com.dropbox") ->
+                    ProviderInfo("Dropbox Provider (staged · copy-only)", isGoogleDriveProvider = false, isLocalProvider = false)
+                auth.contains("nextcloud") ->
+                    ProviderInfo("Nextcloud Provider (staged · copy-only)", isGoogleDriveProvider = false, isLocalProvider = false)
+                auth.isNotBlank() ->
+                    ProviderInfo("Document Provider ($auth · copy-only)", isGoogleDriveProvider = false, isLocalProvider = false)
+                else ->
+                    ProviderInfo("Android Document Picker (copy-only)", isGoogleDriveProvider = false, isLocalProvider = false)
             }
         }
+
+        fun providerLabel(uri: Uri): String = classifyProvider(uri).label
 
         fun apkSigningSha1(context: Context): String? {
             return try {
@@ -81,11 +103,22 @@ class DocumentOffload(
         val mirrorFolders: Boolean = false
     )
 
+    data class CreatedTarget(
+        val uri: Uri,
+        val createdByThisAttempt: Boolean
+    )
+
     interface DocumentTransport {
         fun openOutput(uri: Uri): OutputStream
         fun openInput(uri: Uri): InputStream
-        fun resolveInTree(treeUri: Uri, relativePath: String, mimeType: String, mirrorFolders: Boolean): Uri
-        fun exists(uri: Uri): Boolean
+        /**
+         * Creates a brand-new document inside [treeUri] for [relativePath].
+         * MUST fail without modifying or returning any preexisting document if a file or folder
+         * with the target name already exists.
+         */
+        fun createNewInTree(treeUri: Uri, relativePath: String, mimeType: String, mirrorFolders: Boolean): CreatedTarget
+        fun isSamePhysicalFile(sourceFile: File, targetUri: Uri): Boolean
+        fun ensureTargetNotPopulated(targetUri: Uri)
         fun deleteIncomplete(uri: Uri)
     }
 
@@ -93,23 +126,84 @@ class DocumentOffload(
         private val resolver = context.contentResolver
         private val folderCache = HashMap<String, Uri>()
 
+        private data class ChildDoc(
+            val documentId: String,
+            val displayName: String,
+            val mimeType: String,
+            val uri: Uri
+        ) {
+            val isDirectory: Boolean get() = mimeType == DocumentsContract.Document.MIME_TYPE_DIR
+        }
+
         override fun openOutput(uri: Uri): OutputStream =
             resolver.openOutputStream(uri) ?: throw IOException("Storage provider did not return a writable stream")
 
         override fun openInput(uri: Uri): InputStream =
-            resolver.openInputStream(uri) ?: throw IOException("Storage provider did not allow reading back saved copy")
+            resolver.openInputStream(uri) ?: throw IOException("Storage provider did not allow reading back written stream")
 
-        override fun exists(uri: Uri): Boolean {
+        override fun isSamePhysicalFile(sourceFile: File, targetUri: Uri): Boolean {
+            val canonicalSource = try {
+                sourceFile.canonicalFile
+            } catch (_: Exception) {
+                sourceFile.absoluteFile
+            }
+            if (targetUri.scheme.equals("file", ignoreCase = true)) {
+                val targetFile = targetUri.path?.let(::File)
+                if (targetFile != null) {
+                    val canonicalTarget = try { targetFile.canonicalFile } catch (_: Exception) { targetFile.absoluteFile }
+                    if (canonicalTarget == canonicalSource) return true
+                }
+            }
+            if (targetUri.authority.equals("com.android.externalstorage.documents", ignoreCase = true)) {
+                try {
+                    val docId = DocumentsContract.getDocumentId(targetUri)
+                    if (docId.startsWith("primary:", ignoreCase = true)) {
+                        val rel = docId.substringAfter(':')
+                        val extRoot = Environment.getExternalStorageDirectory().canonicalFile
+                        val candidate = File(extRoot, rel).canonicalFile
+                        if (candidate == canonicalSource) return true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            // Non-destructive read-only FD check catches any local filesystem provider alias, bind mount, or custom DocumentsProvider.
             return try {
-                resolver.query(
-                    uri,
-                    arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
-                    null,
-                    null,
-                    null
-                )?.use { it.moveToFirst() } == true
+                resolver.openFileDescriptor(targetUri, "r")?.use { pfd ->
+                    val sameInode = try {
+                        val srcStat = Os.stat(canonicalSource.absolutePath)
+                        val dstStat = Os.fstat(pfd.fileDescriptor)
+                        srcStat.st_ino != 0L && srcStat.st_dev == dstStat.st_dev && srcStat.st_ino == dstStat.st_ino
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (sameInode) return@use true
+                    val fdNum = try { pfd.fd } catch (_: Exception) { -1 }
+                    if (fdNum >= 0) {
+                        val fdPath = File("/proc/self/fd/$fdNum")
+                        if (fdPath.exists() && fdPath.canonicalFile == canonicalSource) return@use true
+                    }
+                    false
+                } == true
             } catch (_: Exception) {
                 false
+            }
+        }
+
+        override fun ensureTargetNotPopulated(targetUri: Uri) {
+            val existingSize = try {
+                resolver.query(
+                    targetUri,
+                    arrayOf(DocumentsContract.Document.COLUMN_SIZE),
+                    null as Bundle?,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+                } ?: 0L
+            } catch (_: Exception) {
+                0L
+            }
+            if (existingSize > 0L) {
+                throw IOException("Selected destination document already contains data ($existingSize bytes); refusing to overwrite")
             }
         }
 
@@ -117,11 +211,16 @@ class DocumentOffload(
             try {
                 DocumentsContract.deleteDocument(resolver, uri)
             } catch (_: Exception) {
-                // Best-effort cleanup for partial destination files; providers without delete leave local source untouched.
+                // Best-effort cleanup strictly for documents created during the failed attempt.
             }
         }
 
-        override fun resolveInTree(treeUri: Uri, relativePath: String, mimeType: String, mirrorFolders: Boolean): Uri {
+        override fun createNewInTree(
+            treeUri: Uri,
+            relativePath: String,
+            mimeType: String,
+            mirrorFolders: Boolean
+        ): CreatedTarget {
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
             var currentParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
             val parentRel = if (mirrorFolders) relativePath.substringBeforeLast('/', "") else ""
@@ -133,19 +232,34 @@ class DocumentOffload(
                 }
             }
             val fileName = relativePath.substringAfterLast('/')
-            findChildInTree(treeUri, currentParentUri, fileName, wantDirectory = false)?.let { existing ->
-                return existing
+            val existingChildren = listChildren(treeUri, currentParentUri)
+            if (existingChildren.any { it.displayName == fileName }) {
+                throw IOException("Destination '$fileName' already exists in selected folder; refusing to overwrite")
             }
-            return DocumentsContract.createDocument(resolver, currentParentUri, mimeType, fileName)
+            val existingIds = existingChildren.mapTo(HashSet()) { it.documentId }
+            val createdUri = DocumentsContract.createDocument(resolver, currentParentUri, mimeType, fileName)
                 ?: throw IOException("Could not create '$fileName' in selected destination folder")
+            val createdId = try {
+                DocumentsContract.getDocumentId(createdUri)
+            } catch (_: Exception) {
+                null
+            }
+            if (createdId != null && createdId in existingIds) {
+                throw IOException("Provider returned an existing document for '$fileName'; refusing to overwrite")
+            }
+            return CreatedTarget(uri = createdUri, createdByThisAttempt = true)
         }
 
         private fun ensureTreeSubfolder(treeUri: Uri, parentDocUri: Uri, name: String, cacheKey: String): Uri {
             folderCache[cacheKey]?.let { return it }
-            val existing = findChildInTree(treeUri, parentDocUri, name, wantDirectory = true)
-            if (existing != null) {
-                folderCache[cacheKey] = existing
-                return existing
+            val children = listChildren(treeUri, parentDocUri)
+            val sameName = children.firstOrNull { it.displayName == name }
+            if (sameName != null) {
+                if (!sameName.isDirectory) {
+                    throw IOException("Cannot create folder '$name': a file with that name already exists")
+                }
+                folderCache[cacheKey] = sameName.uri
+                return sameName.uri
             }
             val created = DocumentsContract.createDocument(
                 resolver,
@@ -157,31 +271,36 @@ class DocumentOffload(
             return created
         }
 
-        private fun findChildInTree(treeUri: Uri, parentDocUri: Uri, targetName: String, wantDirectory: Boolean): Uri? {
+        private fun listChildren(treeUri: Uri, parentDocUri: Uri): List<ChildDoc> {
             val parentId = DocumentsContract.getDocumentId(parentDocUri)
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
-            resolver.query(
+            val out = ArrayList<ChildDoc>()
+            val cursor = resolver.query(
                 childrenUri,
                 arrayOf(
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                     DocumentsContract.Document.COLUMN_MIME_TYPE
                 ),
-                null,
-                null,
+                null as Bundle?,
                 null
-            )?.use { c ->
+            ) ?: throw IOException("Could not inspect destination folder contents")
+            cursor.use { c ->
                 while (c.moveToNext()) {
                     val childId = c.getString(0) ?: continue
                     val disp = c.getString(1) ?: continue
                     val mime = c.getString(2).orEmpty()
-                    val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
-                    if (disp == targetName && isDir == wantDirectory) {
-                        return DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                    }
+                    out.add(
+                        ChildDoc(
+                            documentId = childId,
+                            displayName = disp,
+                            mimeType = mime,
+                            uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                        )
+                    )
                 }
             }
-            return null
+            return out
         }
     }
 
@@ -193,17 +312,24 @@ class DocumentOffload(
         if (cancelled.get() || Thread.currentThread().isInterrupted) throw InterruptedException("Cancelled")
     }
 
-    fun transferOne(
+    fun copyOne(
         root: File,
         item: Recovery.Item,
-        targetUri: Uri,
-        createdFromTree: Boolean,
+        target: CreatedTarget,
         progress: (Long, Long) -> Unit,
         onStatus: ((String) -> Unit)? = null
-    ): OffloadJournal.Entry {
+    ) {
         checkActive()
+        val targetUri = target.uri
         val label = providerLabel(targetUri)
         val sourceFile = FileActions.validatedSource(root, item)
+        if (transport.isSamePhysicalFile(sourceFile, targetUri)) {
+            throw IOException("Destination resolves to the source file itself; refusing to overwrite")
+        }
+        if (!target.createdByThisAttempt) {
+            transport.ensureTargetNotPopulated(targetUri)
+        }
+
         val sourceDigest = MessageDigest.getInstance("SHA-256")
         var written = 0L
         var lastEmit = 0L
@@ -229,66 +355,47 @@ class DocumentOffload(
                     out.flush()
                 }
             }
-        } catch (t: Throwable) {
-            if (createdFromTree) transport.deleteIncomplete(targetUri)
-            throw t
-        }
-        require(written == item.bytes) { "Local size changed during copy ($written vs ${item.bytes})" }
-        val sourceSha = sourceDigest.digest().joinToString("") { "%02x".format(it) }
+            require(written == item.bytes) { "Local size changed during copy ($written vs ${item.bytes})" }
+            val sourceSha = sourceDigest.digest().joinToString("") { "%02x".format(it) }
 
-        // Read back the written destination Uri to verify byte-for-byte SHA-256 integrity.
-        onStatus?.invoke("Verifying SHA-256 on $label · ${item.file.name}")
-        val remoteDigest = MessageDigest.getInstance("SHA-256")
-        var readBack = 0L
-        var lastVerifyEmit = 0L
-        transport.openInput(targetUri).buffered(BUF_SIZE).use { input ->
-            val buf = ByteArray(BUF_SIZE)
-            while (true) {
-                checkActive()
-                val n = input.read(buf)
-                if (n < 0) break
-                remoteDigest.update(buf, 0, n)
-                readBack += n
-                if (item.bytes > 0L) {
-                    val now = System.nanoTime()
-                    if (now - lastVerifyEmit >= 200_000_000L || readBack == item.bytes) {
-                        val pct = ((readBack * 100L) / item.bytes).toInt().coerceIn(0, 100)
-                        onStatus?.invoke("Verifying SHA-256 · ${item.file.name} ($pct%)")
-                        lastVerifyEmit = now
+            // Provider stream read-back check (verifies provider stream bytes only; not cloud commit proof).
+            onStatus?.invoke("Checking provider stream · ${item.file.name}")
+            val remoteDigest = MessageDigest.getInstance("SHA-256")
+            var readBack = 0L
+            var lastVerifyEmit = 0L
+            transport.openInput(targetUri).buffered(BUF_SIZE).use { input ->
+                val buf = ByteArray(BUF_SIZE)
+                while (true) {
+                    checkActive()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    remoteDigest.update(buf, 0, n)
+                    readBack += n
+                    if (item.bytes > 0L) {
+                        val now = System.nanoTime()
+                        if (now - lastVerifyEmit >= 200_000_000L || readBack == item.bytes) {
+                            val pct = ((readBack * 100L) / item.bytes).toInt().coerceIn(0, 100)
+                            onStatus?.invoke("Checking provider stream · ${item.file.name} ($pct%)")
+                            lastVerifyEmit = now
+                        }
                     }
                 }
             }
-        }
-        val remoteSha = remoteDigest.digest().joinToString("") { "%02x".format(it) }
-        require(readBack == item.bytes && remoteSha.equals(sourceSha, ignoreCase = true)) {
-            "Destination SHA-256 or size mismatch ($readBack/${item.bytes} bytes); local original retained"
-        }
+            val remoteSha = remoteDigest.digest().joinToString("") { "%02x".format(it) }
+            require(readBack == item.bytes && remoteSha.equals(sourceSha, ignoreCase = true)) {
+                "Provider stream size or checksum mismatch ($readBack/${item.bytes} bytes)"
+            }
 
-        // Re-check local source did not change while streaming.
-        val postLocalSha = DriveOffload.hash(root, item, { checkActive() }, null)
-        require(postLocalSha.equals(sourceSha, ignoreCase = true)) {
-            "Local content changed during transfer; local original retained"
+            val postLocalSha = DriveOffload.hash(root, item, { checkActive() }, null)
+            require(postLocalSha.equals(sourceSha, ignoreCase = true)) {
+                "Local content changed during copy"
+            }
+        } catch (t: Throwable) {
+            if (target.createdByThisAttempt) {
+                transport.deleteIncomplete(targetUri)
+            }
+            throw t
         }
-
-        val entry = OffloadJournal.Entry(
-            account = ACCOUNT_ID,
-            path = item.path,
-            bytes = item.bytes,
-            modified = item.modified,
-            sha = sourceSha,
-            remote = targetUri.toString(),
-            session = "",
-            verified = true,
-            removed = false,
-            status = OffloadJournal.Status.VERIFIED,
-            bytesUploaded = item.bytes,
-            lastError = "",
-            attempts = 1,
-            updatedAt = System.currentTimeMillis(),
-            accountEmail = label
-        )
-        journal.promoteWithSha(entry)
-        return entry
     }
 
     fun transferBatch(
@@ -298,19 +405,22 @@ class DocumentOffload(
         listener: DriveOffload.BatchListener = object : DriveOffload.BatchListener {}
     ): DriveOffload.BatchResult {
         val unique = items.distinctBy { it.path }
-        val sampleUri = targets.treeUri ?: targets.perFileUris.values.firstOrNull()
-        val label = sampleUri?.let(::providerLabel) ?: "Android Document Picker"
-        val account = DriveOffload.Account(ACCOUNT_ID, label)
-        journal.saveAccount(account)
-        val queued = journal.enqueueBatch(account, unique)
         val totalBytes = unique.sumOf { it.bytes }
         var completedBytes = 0L
         var attempted = 0
-        var verified = 0
+        var copied = 0
         var failed = 0
         var paused = 0
         var wasCancelled = false
         val failures = ArrayList<DriveOffload.BatchItemFailure>()
+
+        // Detect any duplicate destination URIs up-front so neither colliding item writes to or overwrites the shared URI.
+        val uriFrequency = HashMap<String, Int>()
+        for (item in unique) {
+            val u = targets.perFileUris[item.path]?.toString()
+            if (u != null) uriFrequency[u] = (uriFrequency[u] ?: 0) + 1
+        }
+        val usedTargetUris = HashSet<String>()
 
         for ((index, item) in unique.withIndex()) {
             if (cancelled.get() || Thread.currentThread().isInterrupted || !storageAllowed()) {
@@ -320,133 +430,57 @@ class DocumentOffload(
             attempted++
             listener.onItemStage(index, unique.size, item, "Preparing ${item.file.name}")
             try {
-                val (targetUri, fromTree) = when {
-                    targets.perFileUris[item.path] != null -> targets.perFileUris.getValue(item.path) to false
-                    targets.treeUri != null -> transport.resolveInTree(
+                val explicitUri = targets.perFileUris[item.path]
+                if (explicitUri != null && (uriFrequency[explicitUri.toString()] ?: 0) > 1) {
+                    throw IOException("Duplicate destination URI selected for multiple files in batch; refusing to overwrite")
+                }
+                val createdTarget = when {
+                    explicitUri != null -> CreatedTarget(uri = explicitUri, createdByThisAttempt = false)
+                    targets.treeUri != null -> transport.createNewInTree(
                         targets.treeUri,
                         item.path,
                         mimeTypeFor(item.file),
                         targets.mirrorFolders
-                    ) to true
+                    )
                     else -> throw IllegalArgumentException("No destination selected for ${item.file.name}")
                 }
-                transferOne(
+                val uriKey = createdTarget.uri.toString()
+                if (!usedTargetUris.add(uriKey)) {
+                    if (createdTarget.createdByThisAttempt) {
+                        transport.deleteIncomplete(createdTarget.uri)
+                    }
+                    throw IOException("Destination URI already used in this batch; refusing to overwrite")
+                }
+                copyOne(
                     root = root,
                     item = item,
-                    targetUri = targetUri,
-                    createdFromTree = fromTree,
+                    target = createdTarget,
                     progress = { sent, total ->
                         listener.onItemProgress(index, unique.size, item, sent, total, completedBytes + sent, totalBytes)
                     },
                     onStatus = { msg -> listener.onItemStage(index, unique.size, item, msg) }
                 )
-                verified++
+                copied++
                 completedBytes += item.bytes
             } catch (_: InterruptedException) {
                 wasCancelled = true
                 paused++
-                val wasInterrupted = Thread.interrupted()
-                try {
-                    val latest = journal.findByFile(ACCOUNT_ID, item) ?: queued[index]
-                    if (!latest.verified && !latest.removed) {
-                        journal.save(
-                            latest.copy(
-                                status = OffloadJournal.Status.PAUSED,
-                                bytesUploaded = 0L,
-                                lastError = "Paused; pick destination again to transfer",
-                                updatedAt = System.currentTimeMillis()
-                            )
-                        )
-                    }
-                } finally {
-                    if (wasInterrupted) Thread.currentThread().interrupt()
-                }
                 break
             } catch (e: Exception) {
                 failed++
                 val msg = (e.message ?: e.javaClass.simpleName).take(240)
                 failures.add(DriveOffload.BatchItemFailure(item.path, msg))
-                val latest = journal.findByFile(ACCOUNT_ID, item) ?: queued[index]
-                if (!latest.verified && !latest.removed) {
-                    journal.save(
-                        latest.copy(
-                            status = OffloadJournal.Status.FAILED,
-                            bytesUploaded = 0L,
-                            lastError = msg,
-                            updatedAt = System.currentTimeMillis()
-                        )
-                    )
-                }
             }
         }
         return DriveOffload.BatchResult(
             total = unique.size,
             attempted = attempted,
-            verified = verified,
+            verified = copied,
             failed = failed,
             paused = paused,
             cancelled = wasCancelled,
             blocker = null,
             failures = failures
         )
-    }
-
-    /** Re-verify both local SHA-256 and saved Document Uri SHA-256 before explicitly approved deletion. */
-    fun removeVerified(
-        root: File,
-        item: Recovery.Item,
-        entry: OffloadJournal.Entry,
-        onStatus: ((String) -> Unit)? = null
-    ): FileActions.Change {
-        checkActive()
-        require(
-            entry.verified &&
-                !entry.removed &&
-                isDocumentReceipt(entry) &&
-                entry.path == item.path &&
-                entry.bytes == item.bytes &&
-                entry.modified == item.modified &&
-                entry.sha.matches(Regex("[0-9a-fA-F]{64}"))
-        ) { "No matching verified receipt" }
-
-        val localSha = DriveOffload.hash(root, item, { checkActive() }, null)
-        require(localSha.equals(entry.sha, ignoreCase = true)) { "Local content changed; original retained" }
-
-        val targetUri = Uri.parse(entry.remote)
-        if (!transport.exists(targetUri)) {
-            val reason = "Destination copy is missing or permission expired; local original retained"
-            journal.save(entry.copy(verified = false, status = OffloadJournal.Status.FAILED, lastError = reason, updatedAt = System.currentTimeMillis()))
-            throw DriveOffload.DriveException(DriveOffload.ErrorKind.REMOTE_INVALID, 404, "remoteMissing", reason)
-        }
-
-        val digest = MessageDigest.getInstance("SHA-256")
-        var readBytes = 0L
-        try {
-            transport.openInput(targetUri).buffered(BUF_SIZE).use { input ->
-                val buf = ByteArray(BUF_SIZE)
-                while (true) {
-                    checkActive()
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    digest.update(buf, 0, n)
-                    readBytes += n
-                }
-            }
-        } catch (e: Exception) {
-            if (e is InterruptedException) throw e
-            val reason = "Cannot read saved destination copy (${e.message ?: e.javaClass.simpleName}); local original retained"
-            journal.save(entry.copy(verified = false, status = OffloadJournal.Status.FAILED, lastError = reason, updatedAt = System.currentTimeMillis()))
-            throw DriveOffload.DriveException(DriveOffload.ErrorKind.REMOTE_INVALID, 403, "remoteUnreadable", reason, cause = e)
-        }
-        val remoteSha = digest.digest().joinToString("") { "%02x".format(it) }
-        if (readBytes != entry.bytes || !remoteSha.equals(entry.sha, ignoreCase = true)) {
-            val reason = "Saved destination copy size or SHA-256 mismatch; local original retained"
-            journal.save(entry.copy(verified = false, status = OffloadJournal.Status.FAILED, lastError = reason, updatedAt = System.currentTimeMillis()))
-            throw DriveOffload.DriveException(DriveOffload.ErrorKind.REMOTE_INVALID, 200, "remoteMismatch", reason)
-        }
-
-        onStatus?.invoke("Verified destination SHA-256 · removing local original")
-        check(storageAllowed()) { "Local permission revoked" }
-        return FileActions.delete(root, item)
     }
 }

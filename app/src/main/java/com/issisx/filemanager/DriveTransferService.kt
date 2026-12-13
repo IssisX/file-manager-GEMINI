@@ -51,6 +51,7 @@ class DriveTransferService : Service() {
         val batchTotal: Long = 0L,
         val bytesPerSecond: Long = 0L,
         val etaSeconds: Long? = null,
+        val isPickerCopy: Boolean = false,
         val promptDeleteAfterVerify: Boolean = false,
         val jobPaths: List<String> = emptyList(),
         val lastResult: DriveOffload.BatchResult? = null,
@@ -109,9 +110,8 @@ class DriveTransferService : Service() {
         }
 
         @Volatile
-        internal var documentClientFactory: (Context, JobRequest, OffloadJournal) -> DocumentOffload = { ctx, _, journal ->
+        internal var documentClientFactory: (Context, JobRequest) -> DocumentOffload = { ctx, _ ->
             DocumentOffload(
-                journal = journal,
                 transport = DocumentOffload.ContentResolverTransport(ctx.applicationContext)
             )
         }
@@ -138,17 +138,20 @@ class DriveTransferService : Service() {
             }
             pauseRequested.set(false)
             lastStartError = null
+            val pickerCopy = request.documentTargets != null
+            val effectivePromptDelete = !pickerCopy && request.promptDeleteAfterVerify
             val previousState = state
             publish(
                 ProgressState(
                     running = true,
                     accountEmail = request.account.email,
                     totalItems = request.items.size,
-                    stage = "Starting Google Drive transfer…",
+                    stage = if (pickerCopy) "Starting copy via ${request.account.email}…" else "Starting Google Drive transfer…",
                     batchTotal = request.items.sumOf { it.bytes },
-                    promptDeleteAfterVerify = request.promptDeleteAfterVerify,
+                    isPickerCopy = pickerCopy,
+                    promptDeleteAfterVerify = effectivePromptDelete,
                     jobPaths = request.items.map { it.path },
-                    lastAccount = request.account,
+                    lastAccount = if (pickerCopy) previousState.lastAccount else request.account,
                     resultSequence = previousState.resultSequence
                 )
             )
@@ -215,9 +218,10 @@ class DriveTransferService : Service() {
                     if (!state.running) stopSelf(startId)
                     return START_NOT_STICKY
                 }
+                val prepTitle = if (job.documentTargets != null) "Preparing provider copy…" else "Preparing Drive transfer…"
                 startForeground(
                     NOTIF_ID,
-                    buildNotification("Preparing Drive transfer…", "${job.items.size} files · ${job.account.email}", 0, indeterminate = true),
+                    buildNotification(prepTitle, "${job.items.size} files · ${job.account.email}", 0, indeterminate = true),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 )
                 executor.execute { runJob(job, startId) }
@@ -247,6 +251,9 @@ class DriveTransferService : Service() {
         var rateAnchorBytes = 0L
         var smoothedBps = 0L
 
+        val pickerCopy = job.documentTargets != null
+        val effectivePromptDelete = !pickerCopy && job.promptDeleteAfterVerify
+
         val listener = object : DriveOffload.BatchListener {
             override fun onItemStage(index: Int, total: Int, item: Recovery.Item, stage: String) {
                 val next = state.copy(
@@ -257,7 +264,8 @@ class DriveTransferService : Service() {
                     currentFileName = item.file.name,
                     stage = stage,
                     batchTotal = totalBytes,
-                    promptDeleteAfterVerify = job.promptDeleteAfterVerify,
+                    isPickerCopy = pickerCopy,
+                    promptDeleteAfterVerify = effectivePromptDelete,
                     jobPaths = jobPaths
                 )
                 publish(next)
@@ -296,14 +304,15 @@ class DriveTransferService : Service() {
                     currentIndex = index + 1,
                     totalItems = total,
                     currentFileName = item.file.name,
-                    stage = "Transferring ${item.file.name}",
+                    stage = if (pickerCopy) "Copying ${item.file.name}" else "Transferring ${item.file.name}",
                     itemSent = itemSent,
                     itemTotal = itemTotal,
                     batchSent = batchSent,
                     batchTotal = batchTotal,
                     bytesPerSecond = smoothedBps,
                     etaSeconds = eta,
-                    promptDeleteAfterVerify = job.promptDeleteAfterVerify,
+                    isPickerCopy = pickerCopy,
+                    promptDeleteAfterVerify = effectivePromptDelete,
                     jobPaths = jobPaths
                 )
                 publish(next)
@@ -311,19 +320,22 @@ class DriveTransferService : Service() {
             }
         }
 
+        val previousLastAccount = state.lastAccount
         try {
             if (pauseRequested.get()) {
                 val unique = job.items.distinctBy { it.path }
-                val queued = journal.enqueueBatch(job.account, unique)
-                for (entry in queued) {
-                    if (!entry.verified && !entry.removed) {
-                        journal.save(
-                            entry.copy(
-                                status = OffloadJournal.Status.PAUSED,
-                                lastError = "Paused; resume to continue",
-                                updatedAt = System.currentTimeMillis()
+                if (!pickerCopy) {
+                    val queued = journal.enqueueBatch(job.account, unique)
+                    for (entry in queued) {
+                        if (!entry.verified && !entry.removed) {
+                            journal.save(
+                                entry.copy(
+                                    status = OffloadJournal.Status.PAUSED,
+                                    lastError = "Paused; resume to continue",
+                                    updatedAt = System.currentTimeMillis()
+                                )
                             )
-                        )
+                        }
                     }
                 }
                 result = DriveOffload.BatchResult(
@@ -337,7 +349,7 @@ class DriveTransferService : Service() {
                     failures = emptyList()
                 )
             } else if (job.documentTargets != null) {
-                val createdDoc = documentClientFactory(applicationContext, job, journal)
+                val createdDoc = documentClientFactory(applicationContext, job)
                 docClient = createdDoc
                 activeDocClient.set(createdDoc)
                 if (pauseRequested.get()) {
@@ -384,10 +396,17 @@ class DriveTransferService : Service() {
             val finalResult = result ?: DriveOffload.BatchResult(job.items.size, 0, 0, 0, job.items.size, true, null, emptyList())
             val nextSeq = state.resultSequence + 1L
             val summary = buildString {
-                append(finalResult.verified).append(" of ").append(finalResult.total).append(" verified")
-                if (finalResult.cancelled) append(" · paused")
-                if (finalResult.failed > 0) append(" · ").append(finalResult.failed).append(" failed")
-                append(" · originals retained")
+                if (pickerCopy) {
+                    append(finalResult.verified).append(" of ").append(finalResult.total).append(" copied to provider (cloud sync unverified)")
+                    if (finalResult.cancelled) append(" · stopped")
+                    if (finalResult.failed > 0) append(" · ").append(finalResult.failed).append(" failed")
+                    append(" · originals kept")
+                } else {
+                    append(finalResult.verified).append(" of ").append(finalResult.total).append(" verified")
+                    if (finalResult.cancelled) append(" · paused")
+                    if (finalResult.failed > 0) append(" · ").append(finalResult.failed).append(" failed")
+                    append(" · originals retained")
+                }
             }
             publish(
                 ProgressState(
@@ -398,11 +417,12 @@ class DriveTransferService : Service() {
                     stage = summary,
                     batchSent = if (finalResult.verified == finalResult.total) totalBytes else state.batchSent,
                     batchTotal = totalBytes,
-                    promptDeleteAfterVerify = job.promptDeleteAfterVerify,
+                    isPickerCopy = pickerCopy,
+                    promptDeleteAfterVerify = effectivePromptDelete,
                     jobPaths = jobPaths,
                     lastResult = finalResult,
                     lastExtraNotes = job.extraNotes,
-                    lastAccount = job.account,
+                    lastAccount = if (pickerCopy) previousLastAccount else job.account,
                     resultSequence = nextSeq
                 )
             )
@@ -416,12 +436,13 @@ class DriveTransferService : Service() {
         if (!force && now - lastNotificationMs < 400L) return
         lastNotificationMs = now
         val rateInfo = current.rateAndEtaLabel(this)
+        val prefix = if (current.isPickerCopy) "Copy " else "Drive "
         val title = buildString {
-            append("Drive ").append(current.currentIndex).append('/').append(current.totalItems)
+            append(prefix).append(current.currentIndex).append('/').append(current.totalItems)
             append(" · ").append(current.batchPercent).append('%')
             if (rateInfo.isNotEmpty()) append(" · ").append(rateInfo)
         }
-        val text = if (current.itemTotal > 0L && current.stage.startsWith("Transferring")) {
+        val text = if (current.itemTotal > 0L && (current.stage.startsWith("Transferring") || current.stage.startsWith("Copying"))) {
             "${current.currentFileName} · ${Formatter.formatFileSize(this, current.itemSent)} / ${Formatter.formatFileSize(this, current.itemTotal)}"
         } else {
             current.stage
