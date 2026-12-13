@@ -1,0 +1,446 @@
+package com.issisx.filemanager
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import androidx.test.core.app.ApplicationProvider
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.URI
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Main-path verification for DriveOffload and OffloadJournal using real disposable files,
+ * real Android SQLite (Robolectric), and an in-process Drive v3 resumable-upload harness.
+ * Note: Not a substitute for live Google OAuth / live Drive API device verification.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class DriveOffloadTest {
+    private lateinit var context: Context
+    private lateinit var root: File
+    private lateinit var dbName: String
+    private lateinit var journal: OffloadJournal
+    private lateinit var transport: LocalDriveTransport
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        root = Files.createTempDirectory("drive-offload-test-").toFile().canonicalFile
+        dbName = "drive-offload-test-${UUID.randomUUID()}.db"
+        journal = OffloadJournal(context, dbName)
+        transport = LocalDriveTransport()
+    }
+
+    @After
+    fun tearDown() {
+        journal.close()
+        context.deleteDatabase(dbName)
+        root.deleteRecursively()
+    }
+
+    private fun createFile(relativePath: String, content: ByteArray): Recovery.Item {
+        val f = File(root, relativePath)
+        f.parentFile?.mkdirs()
+        f.writeBytes(content)
+        return Recovery.Item(f, relativePath, f.length(), f.lastModified())
+    }
+
+    private fun newClient(
+        token: String = transport.validToken,
+        tokenRefresher: (() -> String?)? = null,
+        storageAllowed: () -> Boolean = { true },
+        chunkSizeBytes: Int = 256 * 1024
+    ): DriveOffload = DriveOffload(
+        initialToken = token,
+        journal = journal,
+        tokenRefresher = tokenRefresher,
+        transport = transport,
+        storageAllowed = storageAllowed,
+        chunkSizeBytes = chunkSizeBytes,
+        sleepMillis = { /* fast deterministic retries in unit tests */ },
+        maxRetries = 3
+    )
+
+    @Test
+    fun batchUploadVerifiesContentAndRetainsOriginals() {
+        val small = createFile("docs/report.txt", "verified drive batch payload".repeat(200).toByteArray())
+        val multiChunk = createFile("media/clip.bin", ByteArray(600 * 1024) { (it * 31).toByte() })
+        val empty = createFile("docs/empty.txt", ByteArray(0))
+
+        val client = newClient()
+        val account = client.account()
+        assertEquals("acct-1", account.id)
+        assertEquals("tester@example.com", account.email)
+        assertEquals(10_000_000_000L, account.quotaAvailable)
+
+        val result = client.uploadBatch(root, account, listOf(small, multiChunk, empty))
+        assertEquals(3, result.verified)
+        assertEquals(0, result.failed)
+        assertFalse(result.cancelled)
+
+        // Originals must never be removed by upload.
+        assertTrue(small.file.exists())
+        assertTrue(multiChunk.file.exists())
+        assertTrue(empty.file.exists())
+
+        // Receipts persisted and remote content matches byte-for-byte.
+        val receipts = journal.receipts(account.id)
+        assertEquals(3, receipts.size)
+        assertTrue(receipts.all { it.verified && !it.removed && it.status == OffloadJournal.Status.VERIFIED })
+        val multiReceipt = receipts.first { it.path == multiChunk.path }
+        assertArrayEquals(multiChunk.file.readBytes(), transport.storedBytes(multiReceipt.remote))
+    }
+
+    @Test
+    fun interruptedBatchPersistsAndResumesFromConfirmedOffset() {
+        val large = createFile("backup/archive.bin", ByteArray(700 * 1024) { (it * 17).toByte() })
+        val second = createFile("backup/notes.txt", "second file in batch".toByteArray())
+
+        val firstClient = newClient(chunkSizeBytes = 256 * 1024)
+        val account = firstClient.account()
+        var cancelledOnce = false
+
+        val interrupted = firstClient.uploadBatch(
+            root,
+            account,
+            listOf(large, second),
+            object : DriveOffload.BatchListener {
+                override fun onItemProgress(
+                    index: Int,
+                    total: Int,
+                    item: Recovery.Item,
+                    itemSent: Long,
+                    itemTotal: Long,
+                    batchSent: Long,
+                    batchTotal: Long
+                ) {
+                    if (!cancelledOnce && index == 0 && itemSent >= 256 * 1024) {
+                        cancelledOnce = true
+                        firstClient.cancel()
+                    }
+                }
+            }
+        )
+        assertTrue(interrupted.cancelled)
+        assertEquals(0, interrupted.verified)
+
+        // Close and reopen journal to verify persistence across restarts.
+        journal.close()
+        journal = OffloadJournal(context, dbName)
+        val persisted = journal.allReceipts()
+        assertEquals(2, persisted.size)
+        val pausedLarge = persisted.first { it.path == large.path }
+        val queuedSecond = persisted.first { it.path == second.path }
+        assertEquals(OffloadJournal.Status.PAUSED, pausedLarge.status)
+        assertTrue(pausedLarge.session.isNotEmpty())
+        assertEquals(OffloadJournal.Status.QUEUED, queuedSecond.status)
+
+        // Resume with a fresh client: should probe session and complete both files.
+        val resumeClient = newClient(chunkSizeBytes = 256 * 1024)
+        val resumed = resumeClient.uploadBatch(root, account, listOf(large, second))
+        assertEquals(2, resumed.verified)
+        assertEquals(0, resumed.failed)
+        assertTrue(transport.probeRequests.get() >= 1)
+        assertArrayEquals(large.file.readBytes(), transport.storedBytes(pausedLarge.remote))
+    }
+
+    @Test
+    fun transientRateLimitAnd401TokenRefreshRecoverAutomatically() {
+        val file = createFile("docs/retry.bin", ByteArray(300 * 1024) { (it * 7).toByte() })
+        transport.failNextChunkResponses.addAll(listOf(429, 503))
+
+        var refreshed = false
+        val client = newClient(
+            token = "expired-token",
+            tokenRefresher = {
+                refreshed = true
+                transport.validToken
+            },
+            chunkSizeBytes = 256 * 1024
+        )
+        val account = client.account()
+        assertTrue("Expected silent token refresh on HTTP 401", refreshed)
+
+        val entry = client.upload(root, file, account, { _, _ -> })
+        assertTrue(entry.verified)
+        assertArrayEquals(file.file.readBytes(), transport.storedBytes(entry.remote))
+    }
+
+    @Test
+    fun approvedLocalRemovalRequiresFreshRemoteAndLocalVerification() {
+        val good = createFile("clean/good.bin", "safe to remove after verify".toByteArray())
+        val tamperedLocal = createFile("clean/changed.bin", "original local content".toByteArray())
+        val trashedRemote = createFile("clean/trashed.bin", "remote will be trashed".toByteArray())
+
+        val client = newClient()
+        val account = client.account()
+        val batch = client.uploadBatch(root, account, listOf(good, tamperedLocal, trashedRemote))
+        assertEquals(3, batch.verified)
+
+        val goodEntry = journal.findByFile(account.id, good)!!
+        val changedEntry = journal.findByFile(account.id, tamperedLocal)!!
+        val trashedEntry = journal.findByFile(account.id, trashedRemote)!!
+
+        // 1. Tampered local content must block deletion and keep local file.
+        tamperedLocal.file.writeBytes("modified local content".toByteArray())
+        try {
+            client.removeVerified(root, account, tamperedLocal, changedEntry)
+            fail("Expected modified local file to block deletion")
+        } catch (_: IllegalArgumentException) {
+            assertTrue(tamperedLocal.file.exists())
+        }
+
+        // 2. Trashed remote copy must block deletion, retain local file, and mark receipt unverified.
+        transport.markTrashed(trashedEntry.remote)
+        try {
+            client.removeVerified(root, account, trashedRemote, trashedEntry)
+            fail("Expected trashed remote file to block deletion")
+        } catch (e: DriveOffload.DriveException) {
+            assertEquals(DriveOffload.ErrorKind.REMOTE_INVALID, e.kind)
+            assertTrue(trashedRemote.file.exists())
+            val updated = journal.findByFile(account.id, trashedRemote)!!
+            assertFalse(updated.verified)
+            assertEquals(OffloadJournal.Status.FAILED, updated.status)
+        }
+
+        // 3. Re-uploading a previously trashed file allocates a fresh remote ID and succeeds.
+        val reuploaded = client.upload(root, trashedRemote, account, { _, _ -> })
+        assertTrue(reuploaded.verified)
+        assertTrue(reuploaded.remote != trashedEntry.remote)
+
+        // 4. Revoked storage permission must block deletion.
+        val deniedClient = newClient(storageAllowed = { false })
+        try {
+            deniedClient.removeVerified(root, account, good, goodEntry)
+            fail("Expected revoked storage permission to block deletion")
+        } catch (_: IllegalStateException) {
+            assertTrue(good.file.exists())
+        }
+
+        // 5. Verified remote + unchanged local + permission granted deletes local original.
+        val deleted = client.removeVerified(root, account, good, goodEntry)
+        assertEquals(good.path, deleted.source.path)
+        assertFalse(good.file.exists())
+    }
+
+    @Test
+    fun journalMigratesV1SchemaNonDestructively() {
+        val v1DbName = "drive-v1-${UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(v1DbName)
+        dbFile.parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { db ->
+            db.version = 1
+            db.execSQL(
+                "CREATE TABLE transfers(account TEXT NOT NULL,path TEXT NOT NULL,bytes INTEGER NOT NULL,modified INTEGER NOT NULL,sha TEXT NOT NULL,remote TEXT NOT NULL,session TEXT NOT NULL,verified INTEGER NOT NULL,removed INTEGER NOT NULL,PRIMARY KEY(account,path,bytes,modified,sha))"
+            )
+            val sha = "a".repeat(64)
+            db.execSQL(
+                "INSERT INTO transfers VALUES('acct-1','Download/old.zip',1024,1700000000000,'$sha','remote_v1','',1,0)"
+            )
+            db.execSQL(
+                "INSERT INTO transfers VALUES('acct-1','Download/pending.zip',2048,1700000000000,'$sha','remote_v1_p','https://www.googleapis.com/upload/s1',0,0)"
+            )
+        }
+
+        val migrated = OffloadJournal(context, v1DbName)
+        try {
+            val entries = migrated.allReceipts()
+            assertEquals(2, entries.size)
+            val verified = entries.first { it.path == "Download/old.zip" }
+            val pending = entries.first { it.path == "Download/pending.zip" }
+            assertEquals(OffloadJournal.Status.VERIFIED, verified.status)
+            assertEquals(1024L, verified.bytesUploaded)
+            assertEquals(OffloadJournal.Status.PAUSED, pending.status)
+            assertEquals("https://www.googleapis.com/upload/s1", pending.session)
+        } finally {
+            migrated.close()
+            context.deleteDatabase(v1DbName)
+        }
+    }
+
+    @Test
+    fun httpsTransportRejectsUnexpectedHostsAndCleartext() {
+        val https = DriveOffload.HttpsDriveTransport()
+        try {
+            https.execute("http://www.googleapis.com/drive/v3/about", "GET", "tok")
+            fail("Expected HTTP endpoint to be rejected")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+        try {
+            https.execute("https://evil.example.com/drive/v3/about", "GET", "tok")
+            fail("Expected non-Google host to be rejected")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    /** In-process Drive v3 resumable-upload protocol harness for deterministic JVM verification. */
+    private class LocalDriveTransport : DriveOffload.DriveTransport {
+        val validToken = "valid-access-token"
+        private val idSeq = AtomicInteger(1)
+        val probeRequests = AtomicInteger(0)
+        val failNextChunkResponses = ArrayDeque<Int>()
+
+        private data class StoredFile(
+            val id: String,
+            val name: String,
+            val bytes: ByteArray,
+            var trashed: Boolean = false
+        )
+
+        private data class UploadSession(
+            val id: String,
+            val name: String,
+            val totalLength: Long,
+            val data: ByteArrayOutputStream = ByteArrayOutputStream()
+        )
+
+        private val files = ConcurrentHashMap<String, StoredFile>()
+        private val sessions = ConcurrentHashMap<String, UploadSession>()
+
+        override fun abortActive() = Unit
+
+        fun storedBytes(remoteId: String): ByteArray = files.getValue(remoteId).bytes
+
+        fun markTrashed(remoteId: String) {
+            files.getValue(remoteId).trashed = true
+        }
+
+        private fun sha256(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+        private fun metaJson(f: StoredFile): String = JSONObject()
+            .put("id", f.id)
+            .put("name", f.name)
+            .put("size", f.bytes.size.toString())
+            .put("sha256Checksum", sha256(f.bytes))
+            .put("trashed", f.trashed)
+            .put("ownedByMe", true)
+            .put("capabilities", JSONObject().put("canDownload", true))
+            .toString()
+
+        override fun execute(
+            url: String,
+            method: String,
+            token: String,
+            headers: Map<String, String>,
+            body: ByteArray?,
+            streamLength: Long,
+            streamWriter: (((ByteArray, Int, Int) -> Unit) -> Unit)?
+        ): DriveOffload.Response {
+            if (token != validToken) {
+                return DriveOffload.Response(
+                    code = 401,
+                    body = """{"error":{"code":401,"message":"Invalid Credentials","errors":[{"reason":"authError"}]}}""",
+                    location = null,
+                    range = null
+                )
+            }
+            val payload = when {
+                streamWriter != null -> ByteArrayOutputStream().apply {
+                    streamWriter { buf, off, len -> write(buf, off, len) }
+                }.toByteArray()
+                body != null -> body
+                else -> ByteArray(0)
+            }
+            val uri = URI(url)
+            val path = uri.path.orEmpty()
+            val query = uri.rawQuery.orEmpty()
+
+            return when {
+                method == "GET" && path == "/drive/v3/about" -> {
+                    val json = JSONObject()
+                        .put("user", JSONObject().put("permissionId", "acct-1").put("emailAddress", "tester@example.com"))
+                        .put("storageQuota", JSONObject().put("limit", "15000000000").put("usage", "5000000000"))
+                    DriveOffload.Response(200, json.toString(), null, null)
+                }
+                method == "GET" && path == "/drive/v3/files/generateIds" -> {
+                    val id = "remote_file_${idSeq.getAndIncrement()}"
+                    DriveOffload.Response(200, JSONObject().put("ids", JSONArray().put(id)).toString(), null, null)
+                }
+                method == "GET" && path.startsWith("/drive/v3/files/") -> {
+                    val id = path.removePrefix("/drive/v3/files/")
+                    val stored = files[id]
+                    if (stored == null) DriveOffload.Response(404, """{"error":{"code":404,"message":"File not found"}}""", null, null)
+                    else DriveOffload.Response(200, metaJson(stored), null, null)
+                }
+                method == "POST" && path == "/upload/drive/v3/files" && query.contains("uploadType=resumable") -> {
+                    val reqJson = JSONObject(payload.toString(Charsets.UTF_8))
+                    val id = reqJson.getString("id")
+                    if (files.containsKey(id)) {
+                        DriveOffload.Response(409, """{"error":{"code":409,"message":"Duplicate ID"}}""", null, null)
+                    } else {
+                        val total = headers.getValue("X-Upload-Content-Length").toLong()
+                        val sessionId = "sess_${idSeq.getAndIncrement()}"
+                        sessions[sessionId] = UploadSession(id, reqJson.getString("name"), total)
+                        DriveOffload.Response(200, "", "https://www.googleapis.com/upload/session/$sessionId", null)
+                    }
+                }
+                method == "PUT" && path.startsWith("/upload/session/") -> {
+                    val sessionId = path.removePrefix("/upload/session/")
+                    val session = sessions[sessionId]
+                        ?: return DriveOffload.Response(404, """{"error":{"code":404,"message":"Session not found"}}""", null, null)
+                    val range = headers["Content-Range"]
+                    if (range != null && range.startsWith("bytes */")) {
+                        probeRequests.incrementAndGet()
+                        val uploaded = session.data.size()
+                        val hdr = if (uploaded > 0) "bytes=0-${uploaded - 1}" else null
+                        return DriveOffload.Response(308, "", null, hdr)
+                    }
+                    if (failNextChunkResponses.isNotEmpty()) {
+                        val failCode = failNextChunkResponses.removeFirst()
+                        val reason = if (failCode == 429) "rateLimitExceeded" else "backendError"
+                        return DriveOffload.Response(
+                            failCode,
+                            """{"error":{"code":$failCode,"message":"Injected $failCode","errors":[{"reason":"$reason"}]}}""",
+                            null,
+                            null
+                        )
+                    }
+                    if (session.totalLength == 0L) {
+                        val stored = StoredFile(session.id, session.name, ByteArray(0))
+                        files[session.id] = stored
+                        sessions.remove(sessionId)
+                        return DriveOffload.Response(200, metaJson(stored), null, null)
+                    }
+                    val m = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(range.orEmpty())
+                        ?: return DriveOffload.Response(400, """{"error":{"code":400,"message":"Bad Content-Range"}}""", null, null)
+                    val start = m.groupValues[1].toLong()
+                    val end = m.groupValues[2].toLong()
+                    val total = m.groupValues[3].toLong()
+                    if (start != session.data.size().toLong() || payload.size.toLong() != (end - start + 1)) {
+                        return DriveOffload.Response(400, """{"error":{"code":400,"message":"Offset mismatch"}}""", null, null)
+                    }
+                    session.data.write(payload)
+                    if (session.data.size().toLong() == total) {
+                        val stored = StoredFile(session.id, session.name, session.data.toByteArray())
+                        files[session.id] = stored
+                        sessions.remove(sessionId)
+                        DriveOffload.Response(200, metaJson(stored), null, null)
+                    } else {
+                        DriveOffload.Response(308, "", null, "bytes=0-${session.data.size() - 1}")
+                    }
+                }
+                else -> DriveOffload.Response(404, """{"error":{"code":404,"message":"Unknown path $path"}}""", null, null)
+            }
+        }
+    }
+}

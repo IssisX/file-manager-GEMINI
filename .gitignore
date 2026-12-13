@@ -1,0 +1,13 @@
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+*.tflite
+*.task
+
+*.jks
+*.keystore
+*.p12
+*.pfx
+/release/
