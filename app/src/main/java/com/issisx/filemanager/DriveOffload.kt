@@ -45,12 +45,18 @@ class DriveOffload(
             if (Thread.currentThread().isInterrupted) throw InterruptedException("Cancelled")
         }
 
-        fun hash(root: File, item: Recovery.Item): String = hash(root, item) { active() }
+        fun hash(root: File, item: Recovery.Item): String = hash(root, item, { active() }, null)
 
-        internal fun hash(root: File, item: Recovery.Item, checkActive: () -> Unit): String {
+        internal fun hash(
+            root: File,
+            item: Recovery.Item,
+            checkActive: () -> Unit,
+            onProgress: ((Long, Long) -> Unit)? = null
+        ): String {
             val file = FileActions.validatedSource(root, item)
             val digest = MessageDigest.getInstance("SHA-256")
             var count = 0L
+            var lastEmit = 0L
             file.inputStream().buffered().use { input ->
                 val bytes = ByteArray(256 * 1024)
                 while (true) {
@@ -59,6 +65,13 @@ class DriveOffload(
                     if (n < 0) break
                     digest.update(bytes, 0, n)
                     count += n
+                    if (onProgress != null && item.bytes > 0L) {
+                        val now = System.nanoTime()
+                        if (now - lastEmit >= 200_000_000L || count == item.bytes) {
+                            onProgress(count, item.bytes)
+                            lastEmit = now
+                        }
+                    }
                 }
             }
             require(count == item.bytes) { "Local size changed" }
@@ -100,10 +113,13 @@ class DriveOffload(
         val reason: String,
         message: String,
         val retryAfterSeconds: Long? = null,
+        val activationUrl: String? = null,
+        val projectId: String? = null,
         cause: Throwable? = null
     ) : RuntimeException(message, cause) {
         val isRetryable: Boolean get() = kind == ErrorKind.RATE_LIMITED || kind == ErrorKind.TRANSIENT
         val stopsBatch: Boolean get() = kind == ErrorKind.AUTH_EXPIRED || kind == ErrorKind.PERMISSION_DENIED || kind == ErrorKind.QUOTA_EXCEEDED || kind == ErrorKind.RATE_LIMITED
+        val isApiNotEnabled: Boolean get() = kind == ErrorKind.PERMISSION_DENIED && (reason == "accessNotConfigured" || reason == "SERVICE_DISABLED" || activationUrl != null)
     }
 
     data class Account(
@@ -236,6 +252,8 @@ class DriveOffload(
     private fun parseDriveError(code: Int, body: String, retryAfterSeconds: Long?): DriveException {
         var reason = ""
         var apiMessage = ""
+        var activationUrl: String? = null
+        var projectId: String? = null
         if (body.isNotBlank()) {
             try {
                 val err = JSONObject(body).optJSONObject("error")
@@ -245,9 +263,46 @@ class DriveOffload(
                     if (list != null && list.length() > 0) {
                         reason = list.optJSONObject(0)?.optString("reason").orEmpty()
                     }
+                    val details = err.optJSONArray("details")
+                    if (details != null) {
+                        for (i in 0 until details.length()) {
+                            val d = details.optJSONObject(i) ?: continue
+                            if (reason.isEmpty()) reason = d.optString("reason").orEmpty()
+                            val consumer = d.optJSONObject("metadata")?.optString("consumer").orEmpty()
+                            if (consumer.startsWith("projects/")) {
+                                projectId = consumer.removePrefix("projects/").takeIf { it.isNotBlank() }
+                            }
+                            val links = d.optJSONArray("links")
+                            if (links != null) {
+                                for (j in 0 until links.length()) {
+                                    val u = links.optJSONObject(j)?.optString("url").orEmpty()
+                                    if (u.startsWith("https://console.developers.google.com/") || u.startsWith("https://console.cloud.google.com/")) {
+                                        activationUrl = u
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (_: Exception) {
                 // Non-JSON error body from proxy/gateway; classify by HTTP status.
+            }
+        }
+        if (activationUrl == null && apiMessage.isNotEmpty()) {
+            activationUrl = Regex("https://console\\.(?:developers|cloud)\\.google\\.com/[^\\s\"')]+")
+                .find(apiMessage)?.value?.trimEnd('.', ',', ';')
+        }
+        if (projectId == null && activationUrl != null) {
+            projectId = Regex("[?&]project=([A-Za-z0-9_-]+)").find(activationUrl)?.groupValues?.get(1)
+        }
+        if (projectId == null && apiMessage.isNotEmpty()) {
+            projectId = Regex("project\\s+([0-9]{6,20})").find(apiMessage)?.groupValues?.get(1)
+        }
+        if (activationUrl == null && (reason == "accessNotConfigured" || reason == "SERVICE_DISABLED")) {
+            activationUrl = if (projectId != null) {
+                "https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=$projectId"
+            } else {
+                "https://console.cloud.google.com/apis/library/drive.googleapis.com"
             }
         }
         val kind = when {
@@ -264,13 +319,17 @@ class DriveOffload(
             ErrorKind.AUTH_EXPIRED -> "Drive authorization expired (HTTP 401); reconnect Google Drive to resume"
             ErrorKind.QUOTA_EXCEEDED -> "Google Drive storage quota exceeded; originals retained"
             ErrorKind.RATE_LIMITED -> "Drive rate limited (HTTP $code); retry to resume"
-            ErrorKind.PERMISSION_DENIED -> "Drive access denied (HTTP 403${if (reason.isNotEmpty()) " · $reason" else ""}); check Drive API access and OAuth registration"
+            ErrorKind.PERMISSION_DENIED -> if (reason == "accessNotConfigured" || reason == "SERVICE_DISABLED") {
+                "Google Drive API is not enabled yet for Cloud project${projectId?.let { " $it" } ?: ""} (HTTP 403 · accessNotConfigured). Enable Drive API once or use Android Drive Picker."
+            } else {
+                "Drive access denied (HTTP 403${if (reason.isNotEmpty()) " · $reason" else ""}); check Drive API access and OAuth registration"
+            }
             ErrorKind.TRANSIENT -> "Temporary Drive service error (HTTP $code); retry to resume"
             ErrorKind.CONFLICT -> "Drive file ID conflict (HTTP 409)"
             ErrorKind.SESSION_EXPIRED -> "Drive upload session expired (HTTP $code)"
             else -> "Drive HTTP $code${if (reason.isNotEmpty()) " ($reason)" else ""}${if (apiMessage.isNotEmpty()) ": ${apiMessage.take(120)}" else ""}"
         }
-        return DriveException(kind, code, reason, detail, retryAfterSeconds)
+        return DriveException(kind, code, reason, detail, retryAfterSeconds, activationUrl, projectId)
     }
 
     private fun bindAccount(account: Account) {
@@ -510,7 +569,10 @@ class DriveOffload(
     ): OffloadJournal.Entry {
         checkActive()
         bindAccount(account)
-        val sha = hash(root, item) { checkActive() }
+        val sha = hash(root, item, { checkActive() }) { hashed, total ->
+            val pct = if (total > 0L) ((hashed * 100L) / total).toInt().coerceIn(0, 100) else 100
+            onStatus?.invoke("Preparing SHA-256 · ${item.file.name} ($pct%)")
+        }
         val existing = journal.find(account.id, item, sha)
         var entry = if (existing != null) {
             existing.copy(
@@ -799,7 +861,11 @@ class DriveOffload(
         require(meta != null && matches(meta, entry.remote, item.bytes, sha)) {
             "Drive SHA-256, size or download access not verified; original retained"
         }
-        require(hash(root, item) { checkActive() } == sha) {
+        val postSha = hash(root, item, { checkActive() }) { hashed, total ->
+            val pct = if (total > 0L) ((hashed * 100L) / total).toInt().coerceIn(0, 100) else 100
+            onStatus?.invoke("Verifying local SHA-256 · ${item.file.name} ($pct%)")
+        }
+        require(postSha == sha) {
             "Local content changed during transfer; original retained"
         }
         entry = entry.copy(
@@ -934,7 +1000,7 @@ class DriveOffload(
                 entry.bytes == item.bytes &&
                 entry.modified == item.modified
         ) { "No matching verified receipt" }
-        require(hash(root, item) { checkActive() } == entry.sha) { "Local content changed; original retained" }
+        require(hash(root, item, { checkActive() }) == entry.sha) { "Local content changed; original retained" }
         val meta = metadata(entry.remote)
         if (meta == null || !matches(meta, entry.remote, entry.bytes, entry.sha)) {
             val reason = when {

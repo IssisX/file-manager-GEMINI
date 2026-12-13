@@ -68,6 +68,12 @@ class DriveOffloadTest {
                 expectedAccountId = req.account.id
             )
         }
+        DriveTransferService.documentClientFactory = { ctx, _, j ->
+            DocumentOffload(
+                journal = j,
+                transport = DocumentOffload.ContentResolverTransport(ctx.applicationContext)
+            )
+        }
         journal.close()
         context.deleteDatabase(dbName)
         context.deleteDatabase("drive_offload.db")
@@ -625,6 +631,234 @@ class DriveOffloadTest {
         assertEquals(listOf(extra2), RecoveryActivity.duplicateOffloadTargets(members, setOf(extra2.path, "other/unrelated.txt")))
     }
 
+    @Test
+    fun accessNotConfiguredErrorExtractsActivationUrlAndProjectId() {
+        val raw403 = """
+            {
+              "error": {
+                "code": 403,
+                "message": "Google Drive API has not been used in project 987654321098 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=987654321098 then retry.",
+                "errors": [
+                  {
+                    "domain": "usageLimits",
+                    "reason": "accessNotConfigured",
+                    "message": "Google Drive API has not been used in project 987654321098 before or it is disabled."
+                  }
+                ],
+                "status": "PERMISSION_DENIED",
+                "details": [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.Help",
+                    "links": [
+                      {
+                        "description": "Google developers console API activation",
+                        "url": "https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=987654321098"
+                      }
+                    ]
+                  },
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "SERVICE_DISABLED",
+                    "domain": "googleapis.com",
+                    "metadata": {
+                      "consumer": "projects/987654321098",
+                      "service": "drive.googleapis.com"
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        transport.customAboutResponse = DriveOffload.Response(403, raw403, null, null)
+        val client = newClient()
+        try {
+            client.account()
+            fail("Expected HTTP 403 accessNotConfigured to throw DriveException")
+        } catch (e: DriveOffload.DriveException) {
+            assertTrue("Expected isApiNotEnabled=true", e.isApiNotEnabled)
+            assertEquals("987654321098", e.projectId)
+            assertEquals(
+                "https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=987654321098",
+                e.activationUrl
+            )
+        } finally {
+            transport.customAboutResponse = null
+        }
+    }
+
+    @Test
+    fun documentOffloadVerifiesSha256ReadBackAndProtectsOriginalsOnRemoval() {
+        val cameraClip = createFile("DCIM/Camera/20230919_210744.mp4", ByteArray(420 * 1024) { (it * 23).toByte() })
+        val secondClip = createFile("DCIM/Camera/tampered_dest.mp4", "important video bytes".repeat(300).toByteArray())
+
+        val memDocTransport = InMemoryDocumentTransport()
+        val uri1 = android.net.Uri.parse("content://com.google.android.apps.docs.storage/document/acc%3D1%3Bdoc%3Dclip1")
+        val uri2 = android.net.Uri.parse("content://com.google.android.apps.docs.storage/document/acc%3D1%3Bdoc%3Dclip2")
+
+        DriveTransferService.documentClientFactory = { _, _, serviceJournal ->
+            DocumentOffload(
+                journal = serviceJournal,
+                transport = memDocTransport,
+                storageAllowed = { true }
+            )
+        }
+
+        val account = DriveOffload.Account(DocumentOffload.ACCOUNT_ID, DocumentOffload.providerLabel(uri1))
+        assertEquals("Google Drive (Android Picker)", account.email)
+
+        val started = DriveTransferService.startBatch(
+            context,
+            DriveTransferService.JobRequest(
+                token = "",
+                account = account,
+                root = root,
+                items = listOf(cameraClip, secondClip),
+                mirrorFolders = false,
+                documentTargets = DocumentOffload.TargetSpec(
+                    perFileUris = mapOf(
+                        cameraClip.path to uri1,
+                        secondClip.path to uri2
+                    )
+                ),
+                promptDeleteAfterVerify = true
+            )
+        )
+        assertTrue(started)
+        val startIntent = Shadows.shadowOf(context as android.app.Application).nextStartedService
+        val controller = Robolectric.buildService(DriveTransferService::class.java, startIntent)
+            .create()
+            .startCommand(0, 1)
+
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (DriveTransferService.isRunning() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+        assertFalse(DriveTransferService.isRunning())
+        val finalState = DriveTransferService.state
+        assertTrue(finalState.promptDeleteAfterVerify)
+        assertEquals(2, finalState.lastResult!!.verified)
+        assertEquals(0, finalState.lastResult!!.failed)
+        assertTrue(cameraClip.file.exists())
+        assertTrue(secondClip.file.exists())
+        assertArrayEquals(cameraClip.file.readBytes(), memDocTransport.bytesAt(uri1))
+
+        val serviceJournal = OffloadJournal(context)
+        try {
+            val docClient = DocumentOffload(serviceJournal, memDocTransport, storageAllowed = { true })
+            val entry1 = serviceJournal.findByFile(DocumentOffload.ACCOUNT_ID, cameraClip)!!
+            val entry2 = serviceJournal.findByFile(DocumentOffload.ACCOUNT_ID, secondClip)!!
+            assertTrue(DocumentOffload.isDocumentReceipt(entry1))
+
+            // Tampering with destination bytes on Drive/Provider must block local deletion and mark receipt failed.
+            memDocTransport.tamper(uri2, "corrupted remote payload".toByteArray())
+            try {
+                docClient.removeVerified(root, secondClip, entry2)
+                fail("Expected tampered destination stream to block local deletion")
+            } catch (e: DriveOffload.DriveException) {
+                assertEquals(DriveOffload.ErrorKind.REMOTE_INVALID, e.kind)
+                assertTrue("Original local file must remain untouched", secondClip.file.exists())
+                val downgraded = serviceJournal.findByFile(DocumentOffload.ACCOUNT_ID, secondClip)!!
+                assertFalse(downgraded.verified)
+            }
+
+            // Untampered destination + unchanged local SHA-256 allows verified local deletion.
+            val change = docClient.removeVerified(root, cameraClip, entry1)
+            assertEquals(cameraClip.path, change.source.path)
+            assertFalse("Verified local original should be deleted", cameraClip.file.exists())
+        } finally {
+            serviceJournal.close()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun storageToolkitValidatesMediaCategoriesFolderCreationRenameAndIndexOverview() {
+        val video = createFile("DCIM/Camera/movie.MP4", "video".toByteArray())
+        val archive = createFile("Download/backup.tar.gz", "archive".toByteArray())
+        assertTrue(StorageToolkit.MediaCategory.VIDEO.matches(video))
+        assertFalse(StorageToolkit.MediaCategory.IMAGE.matches(video))
+        assertTrue(StorageToolkit.MediaCategory.ARCHIVE.matches(archive))
+
+        // Safe folder creation + rejection of traversal/protected paths/duplicates.
+        val createdRel = StorageToolkit.createFolder(root, "DCIM", "OffloadStaging")
+        assertEquals("DCIM/OffloadStaging", createdRel)
+        assertTrue(File(root, createdRel).isDirectory)
+        try {
+            StorageToolkit.createFolder(root, "DCIM", "../escape")
+            fail("Expected path separator in folder name to be rejected")
+        } catch (_: IllegalArgumentException) {}
+        try {
+            StorageToolkit.createFolder(root, "Android/data", "blocked")
+            fail("Expected Android/data protected location to be rejected")
+        } catch (_: IllegalArgumentException) {}
+
+        // Safe file rename without overwrite.
+        val existing = createFile("DCIM/Camera/taken.mp4", "other".toByteArray())
+        try {
+            StorageToolkit.renameFile(root, video, "taken.mp4")
+            fail("Expected rename onto existing file to be rejected")
+        } catch (_: IllegalArgumentException) {
+            assertTrue(video.file.exists())
+            assertTrue(existing.file.exists())
+        }
+        val renamed = StorageToolkit.renameFile(root, video, "vacation_2026.mp4")
+        assertFalse(video.file.exists())
+        assertEquals("DCIM/Camera/vacation_2026.mp4", renamed.destination!!.path)
+        assertTrue(renamed.destination!!.file.exists())
+
+        // Non-blocking IndexOverview reads SQLite stats cleanly.
+        val idx = Index(context)
+        try {
+            val overview = StorageToolkit.readSharedIndexOverview(idx, root)
+            assertEquals(0, overview.indexedFiles)
+            assertFalse(overview.modelStatus.isBlank())
+        } finally {
+            idx.dispose()
+            context.deleteDatabase("intelligence.db")
+        }
+    }
+
+    private class InMemoryDocumentTransport : DocumentOffload.DocumentTransport {
+        private val blobs = ConcurrentHashMap<String, ByteArray>()
+
+        fun bytesAt(uri: android.net.Uri): ByteArray = blobs.getValue(uri.toString())
+
+        fun tamper(uri: android.net.Uri, newBytes: ByteArray) {
+            blobs[uri.toString()] = newBytes
+        }
+
+        override fun openOutput(uri: android.net.Uri): java.io.OutputStream {
+            return object : ByteArrayOutputStream() {
+                override fun close() {
+                    super.close()
+                    blobs[uri.toString()] = toByteArray()
+                }
+            }
+        }
+
+        override fun openInput(uri: android.net.Uri): java.io.InputStream {
+            val data = blobs[uri.toString()] ?: throw java.io.IOException("Missing URI $uri")
+            return data.inputStream()
+        }
+
+        override fun resolveInTree(
+            treeUri: android.net.Uri,
+            relativePath: String,
+            mimeType: String,
+            mirrorFolders: Boolean
+        ): android.net.Uri {
+            val key = if (mirrorFolders) relativePath else relativePath.substringAfterLast('/')
+            return android.net.Uri.parse("$treeUri/${android.net.Uri.encode(key)}")
+        }
+
+        override fun exists(uri: android.net.Uri): Boolean = blobs.containsKey(uri.toString())
+
+        override fun deleteIncomplete(uri: android.net.Uri) {
+            blobs.remove(uri.toString())
+        }
+    }
+
     /** In-process Drive v3 resumable-upload protocol harness for deterministic JVM verification. */
     private class LocalDriveTransport : DriveOffload.DriveTransport {
         val validToken = "valid-access-token"
@@ -635,6 +869,7 @@ class DriveOffloadTest {
         val failNextChunkResponses = ArrayDeque<Int>()
         val forceNextChunk401 = AtomicBoolean(false)
         @Volatile var onChunkHook: (() -> Unit)? = null
+        @Volatile var customAboutResponse: DriveOffload.Response? = null
 
         private data class StoredFile(
             val id: String,
@@ -710,6 +945,7 @@ class DriveOffloadTest {
             val query = uri.rawQuery.orEmpty()
 
             if (method == "GET" && path == "/drive/v3/about") {
+                customAboutResponse?.let { return it }
                 return when (token) {
                     validToken -> {
                         val json = JSONObject()
