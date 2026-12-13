@@ -22,9 +22,11 @@ class DriveOffload(
     private val storageAllowed: () -> Boolean = { android.os.Environment.isExternalStorageManager() },
     private val chunkSizeBytes: Int = CHUNK,
     private val sleepMillis: (Long) -> Unit = { Thread.sleep(it) },
-    private val maxRetries: Int = 4
+    private val maxRetries: Int = 4,
+    expectedAccountId: String? = null
 ) {
     @Volatile private var currentToken: String = initialToken
+    @Volatile private var boundAccountId: String? = expectedAccountId
     private val cancelled = AtomicBoolean(false)
 
     companion object {
@@ -72,6 +74,12 @@ class DriveOffload(
                 meta.optString("size").toLongOrNull() == bytes &&
                 sha.matches(Regex("[0-9a-f]{64}")) &&
                 meta.optString("sha256Checksum").equals(sha, true)
+
+        /** Bounded 64-byte ASCII key for Drive appProperties (7 + 64 = 71 UTF-8 bytes <= 124-byte limit). */
+        internal fun folderPropertyValue(pathKey: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(pathKey.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
     }
 
     enum class ErrorKind {
@@ -265,6 +273,38 @@ class DriveOffload(
         return DriveException(kind, code, reason, detail, retryAfterSeconds)
     }
 
+    private fun bindAccount(account: Account) {
+        val expected = boundAccountId
+        if (expected == null) {
+            boundAccountId = account.id
+        } else if (expected != account.id) {
+            throw DriveException(
+                ErrorKind.AUTH_EXPIRED,
+                401,
+                "accountMismatch",
+                "Drive account mismatch; paused without sending data"
+            )
+        }
+    }
+
+    private fun verifyTokenAccount(token: String, expectedId: String): Boolean {
+        return try {
+            checkActive()
+            val r = transport.execute(
+                url = "$API/about?fields=user(permissionId,emailAddress)",
+                method = "GET",
+                token = token
+            )
+            if (r.code !in 200..299) return false
+            val actualId = JSONObject(r.body).optJSONObject("user")?.optString("permissionId").orEmpty()
+            actualId.isNotBlank() && actualId == expectedId
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun executeOnce(
         url: String,
         method: String = "GET",
@@ -280,6 +320,15 @@ class DriveOffload(
                 checkActive()
                 val refreshed = tokenRefresher.invoke()
                 if (!refreshed.isNullOrBlank() && refreshed != currentToken) {
+                    val expected = boundAccountId
+                    if (expected != null && !verifyTokenAccount(refreshed, expected)) {
+                        throw DriveException(
+                            ErrorKind.AUTH_EXPIRED,
+                            401,
+                            "accountMismatch",
+                            "Refreshed Drive token did not match the approved account; paused without sending data"
+                        )
+                    }
                     currentToken = refreshed
                     checkActive()
                     return transport.execute(url, method, currentToken, headers, body, streamLength, streamWriter)
@@ -352,6 +401,7 @@ class DriveOffload(
             quotaUsage = quota?.optString("usage")?.toLongOrNull()
         )
         require(account.id.isNotBlank() && account.email.isNotBlank()) { "Drive account identity unavailable" }
+        bindAccount(account)
         return account
     }
 
@@ -365,14 +415,12 @@ class DriveOffload(
 
     private val folderCache = HashMap<String, String>()
 
-    private fun escapeDriveQuery(value: String): String =
-        value.replace("\\", "\\\\").replace("'", "\\'")
-
     private fun ensureFolder(name: String, pathKey: String, parentId: String?): String {
-        folderCache[pathKey]?.let { return it }
+        val propValue = folderPropertyValue(pathKey)
+        folderCache[propValue]?.let { return it }
         val q = buildString {
             append("mimeType='").append(FOLDER_MIME).append("' and trashed=false")
-            append(" and appProperties has { key='fm_path' and value='").append(escapeDriveQuery(pathKey)).append("' }")
+            append(" and appProperties has { key='fm_path' and value='").append(propValue).append("' }")
             if (parentId != null) append(" and '").append(id(parentId)).append("' in parents")
         }
         val encoded = URLEncoder.encode(q, "UTF-8")
@@ -380,13 +428,13 @@ class DriveOffload(
             .optJSONArray("files")
         if (found != null && found.length() > 0) {
             val existingId = id(found.getJSONObject(0).getString("id"))
-            folderCache[pathKey] = existingId
+            folderCache[propValue] = existingId
             return existingId
         }
         val body = JSONObject()
             .put("name", name)
             .put("mimeType", FOLDER_MIME)
-            .put("appProperties", JSONObject().put("fm_path", pathKey))
+            .put("appProperties", JSONObject().put("fm_path", propValue))
         if (parentId != null) body.put("parents", JSONArray().put(id(parentId)))
         val created = ok(
             requestWithRetry(
@@ -397,7 +445,7 @@ class DriveOffload(
             )
         )
         val createdId = id(created.getString("id"))
-        folderCache[pathKey] = createdId
+        folderCache[propValue] = createdId
         return createdId
     }
 
@@ -461,6 +509,7 @@ class DriveOffload(
         mirrorFolders: Boolean = false
     ): OffloadJournal.Entry {
         checkActive()
+        bindAccount(account)
         val sha = hash(root, item) { checkActive() }
         val existing = journal.find(account.id, item, sha)
         var entry = if (existing != null) {
@@ -774,6 +823,7 @@ class DriveOffload(
         listener: BatchListener = object : BatchListener {},
         mirrorFolders: Boolean = false
     ): BatchResult {
+        bindAccount(account)
         val unique = items.distinctBy { it.path }
         val queued = journal.enqueueBatch(account, unique)
         val totalBytes = unique.sumOf { it.bytes }
@@ -826,10 +876,25 @@ class DriveOffload(
                 }
                 break
             } catch (e: Exception) {
-                failed++
                 val msg = (e.message ?: e.javaClass.simpleName).take(240)
-                failures.add(BatchItemFailure(item.path, msg))
                 val latest = journal.findByFile(account.id, item) ?: queued[index]
+                if (e is DriveException && e.reason == "accountMismatch") {
+                    wasCancelled = true
+                    paused++
+                    blocker = msg
+                    if (!latest.verified && !latest.removed) {
+                        journal.save(
+                            latest.copy(
+                                status = OffloadJournal.Status.PAUSED,
+                                lastError = msg,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    break
+                }
+                failed++
+                failures.add(BatchItemFailure(item.path, msg))
                 if (!latest.verified && !latest.removed) {
                     journal.save(
                         latest.copy(
@@ -860,6 +925,7 @@ class DriveOffload(
     /** Fetch server metadata again and rehash local contents before an explicitly authorized delete. */
     fun removeVerified(root: File, account: Account, item: Recovery.Item, entry: OffloadJournal.Entry): FileActions.Change {
         checkActive()
+        bindAccount(account)
         require(
             entry.verified &&
                 !entry.removed &&

@@ -102,6 +102,7 @@ class RecoveryActivity:Activity() {
     private var driveTransferState=DriveTransferService.state
     private var handledDriveResultSeq=DriveTransferService.state.resultSequence
     private var notifPermissionAsked=false
+    private var inForeground=false
     private val driveTransferListener:(DriveTransferService.ProgressState)->Unit={state->onDriveServiceState(state)}
     private var cleanupGroups=emptyList<Cleanup.Group>()
     private var cleanupCoverage=""
@@ -360,9 +361,17 @@ class RecoveryActivity:Activity() {
             }
         }catch(e:Exception){selected.clear()}
     }
+    override fun onStart() {
+        super.onStart()
+        inForeground=true
+    }
     override fun onPause() {
         saveSelection()
         super.onPause()
+    }
+    override fun onStop() {
+        inForeground=false
+        super.onStop()
     }
     private fun dp(value:Int)=(value*resources.displayMetrics.density+0.5f).toInt()
     private fun vertical()=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
@@ -981,13 +990,17 @@ class RecoveryActivity:Activity() {
         val g=openedGroup
         if(g!=null) {
             if(g.duplicate&&g.members.size>1){
+                val targets=duplicateOffloadTargets(g.members,selected.keys)
+                val offloadLabel=if(g.members.any{selected.containsKey(it.path)})"Offload selected ("+targets.size+")" else "Offload extras ("+targets.size+")"
                 row("Select extras (keep 1)" to {
                     g.members.forEach{selected.remove(it.path)}
                     val extras=g.members.drop(1)
                     extras.forEach{selected[it.path]=it}
                     status.text="Selected "+extras.size+" redundant copies · keeping "+g.members.first().path
                     render(false)
-                },"Offload" to {startOffload(g.members)},primary=true)
+                },offloadLabel to {
+                    startOffload(duplicateOffloadTargets(g.members,selected.keys))
+                },primary=true)
             }else{
                 row("Select ▾" to {selectListed()},"Offload" to {startOffload(g.members)})
             }
@@ -1595,6 +1608,10 @@ class RecoveryActivity:Activity() {
             openDrivePage()
             return
         }
+        if(!inForeground || isFinishing || isDestroyed){
+            status.text="Return to File Manager and tap Resume to start Google Drive upload"
+            return
+        }
         requestNotificationPermissionIfNeeded()
         val started=DriveTransferService.startBatch(
             this,
@@ -1609,7 +1626,7 @@ class RecoveryActivity:Activity() {
             )
         )
         if(!started){
-            status.text="A Drive transfer is already running"
+            status.text=DriveTransferService.lastStartError ?: "A Drive transfer is already running"
         }
         openDrivePage()
     }
@@ -1767,9 +1784,17 @@ class RecoveryActivity:Activity() {
                 addCardBtn("Open Drive copy"){try{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://drive.google.com/open?id="+Uri.encode(entry.remote))))}catch(e:Exception){status.text="Unable to open Drive copy"}}
                 if(!entry.removed)addCardBtn("Remove local",dangerText=true){confirmDriveRemoval(listOf(entry))}
             }else if(!entry.removed){
-                addCardBtn("Resume",primary=true){resumePendingEntries(listOf(entry))}
-                addCardBtn("Remove from queue"){
-                    browseWorker.submit{offloadJournal.removePending(entry);loadLocalReceipts(false)}
+                if(!live.running){
+                    addCardBtn("Resume",primary=true){resumePendingEntries(listOf(entry))}
+                    addCardBtn("Remove from queue"){
+                        if(DriveTransferService.isRunning()){
+                            status.text="Pause the active Drive transfer before editing the queue"
+                        }else{
+                            browseWorker.submit{offloadJournal.removePending(entry);loadLocalReceipts(false)}
+                        }
+                    }
+                }else{
+                    c.addView(label("Pause active batch to edit queue",11,muted).apply{setPadding(0,dp(4),0,0)})
                 }
             }
             if(btnRow.childCount>0)c.addView(btnRow)
@@ -2021,5 +2046,11 @@ class RecoveryActivity:Activity() {
         stopAll();browseWorker.shutdownNow();censusWorker.shutdownNow()
         searchWorker.shutdownNow();contentSearchWorker.execute{searchIndex.dispose()};contentSearchWorker.shutdown()
         worker.execute{index.dispose();offloadJournal.close()};worker.shutdown();super.onDestroy()
+    }
+    companion object {
+        internal fun duplicateOffloadTargets(members:List<Recovery.Item>,selectedPaths:Set<String>):List<Recovery.Item>{
+            val picked=members.filter{it.path in selectedPaths}
+            return if(picked.isNotEmpty()) picked else members.drop(1)
+        }
     }
 }
