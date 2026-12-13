@@ -1,6 +1,7 @@
 package com.issisx.filemanager
 
 import android.content.Context
+import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import org.json.JSONArray
@@ -9,20 +10,26 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
+import java.net.URLDecoder
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -50,8 +57,16 @@ class DriveOffloadTest {
 
     @After
     fun tearDown() {
+        DriveTransferService.clientFactory = { req, j ->
+            DriveOffload(
+                initialToken = req.token,
+                journal = j,
+                tokenRefresher = req.tokenRefresher
+            )
+        }
         journal.close()
         context.deleteDatabase(dbName)
+        context.deleteDatabase("drive_offload.db")
         root.deleteRecursively()
     }
 
@@ -292,33 +307,168 @@ class DriveOffloadTest {
         }
     }
 
+    @Test
+    fun mirrorFoldersCreatesAndReusesNestedDriveFoldersWithoutDuplicates() {
+        val photo1 = createFile("DCIM/Camera/img1.jpg", "photo one payload".toByteArray())
+        val photo2 = createFile("DCIM/Camera/img2.jpg", "photo two payload".toByteArray())
+        val dl = createFile("Download/manual.pdf", "manual pdf payload".toByteArray())
+        val topLevel = createFile("notes.txt", "root level file".toByteArray())
+
+        val client1 = newClient()
+        val account = client1.account()
+        val firstBatch = client1.uploadBatch(root, account, listOf(photo1, dl, topLevel), mirrorFolders = true)
+        assertEquals(3, firstBatch.verified)
+        assertEquals(0, firstBatch.failed)
+
+        // Expected folder tree: root("File Manager Offloads"), "DCIM", "DCIM/Camera", "Download" = 4 folders total.
+        assertEquals(4, transport.folderCount())
+        val rootFolderId = transport.folderIdByPath("__root__")!!
+        val cameraFolderId = transport.folderIdByPath("DCIM/Camera")!!
+        val downloadFolderId = transport.folderIdByPath("Download")!!
+
+        assertEquals(cameraFolderId, transport.storedParent(journal.findByFile(account.id, photo1)!!.remote))
+        assertEquals(downloadFolderId, transport.storedParent(journal.findByFile(account.id, dl)!!.remote))
+        assertEquals(rootFolderId, transport.storedParent(journal.findByFile(account.id, topLevel)!!.remote))
+
+        // A brand-new client (empty in-memory folderCache) should query Drive and reuse existing folders without creating duplicates.
+        val client2 = newClient()
+        val secondBatch = client2.uploadBatch(root, account, listOf(photo2), mirrorFolders = true)
+        assertEquals(1, secondBatch.verified)
+        assertEquals(4, transport.folderCount())
+        assertEquals(cameraFolderId, transport.storedParent(journal.findByFile(account.id, photo2)!!.remote))
+    }
+
+    @Test
+    fun driveTransferServiceRunsBatchAndSupportsPause() {
+        val item1 = createFile("DCIM/batch_a.bin", ByteArray(300 * 1024) { (it * 13).toByte() })
+        val item2 = createFile("DCIM/batch_b.bin", ByteArray(300 * 1024) { (it * 29).toByte() })
+        val account = newClient().account()
+
+        DriveTransferService.clientFactory = { req, serviceJournal ->
+            DriveOffload(
+                initialToken = req.token,
+                journal = serviceJournal,
+                tokenRefresher = req.tokenRefresher,
+                transport = transport,
+                storageAllowed = { true },
+                chunkSizeBytes = 128 * 1024,
+                sleepMillis = {},
+                maxRetries = 2
+            )
+        }
+
+        val started = DriveTransferService.startBatch(
+            context,
+            DriveTransferService.JobRequest(
+                token = transport.validToken,
+                account = account,
+                root = root,
+                items = listOf(item1, item2),
+                mirrorFolders = true
+            )
+        )
+        assertTrue("Expected DriveTransferService.startBatch to accept job", started)
+        // Starting a second batch while one is active must be rejected.
+        assertFalse(
+            DriveTransferService.startBatch(
+                context,
+                DriveTransferService.JobRequest(transport.validToken, account, root, listOf(item1), mirrorFolders = false)
+            )
+        )
+
+        val startIntent = Shadows.shadowOf(context as android.app.Application).nextStartedService
+        assertNotNull("Expected foreground service start intent", startIntent)
+        // Access token must never be placed in Intent extras.
+        assertTrue(startIntent.extras == null || startIntent.extras!!.isEmpty)
+
+        val controller = Robolectric.buildService(DriveTransferService::class.java, startIntent)
+            .create()
+            .startCommand(0, 1)
+
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (DriveTransferService.isRunning() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+        assertFalse("Expected background batch to finish within timeout", DriveTransferService.isRunning())
+        val finalState = DriveTransferService.state
+        assertNotNull(finalState.lastResult)
+        assertEquals(2, finalState.lastResult!!.verified)
+        assertEquals(0, finalState.lastResult!!.failed)
+        assertEquals(100, finalState.batchPercent)
+
+        // Verify pause mid-transfer cleanly cancels and leaves partial progress resumable.
+        val pauseItem = createFile("DCIM/pause_me.bin", ByteArray(512 * 1024) { (it * 5).toByte() })
+        val chunkLatch = CountDownLatch(1)
+        transport.onChunkHook = {
+            chunkLatch.countDown()
+            DriveTransferService.requestPause()
+        }
+        assertTrue(
+            DriveTransferService.startBatch(
+                context,
+                DriveTransferService.JobRequest(transport.validToken, account, root, listOf(pauseItem), mirrorFolders = false)
+            )
+        )
+        val secondIntent = Shadows.shadowOf(context as android.app.Application).nextStartedService
+        controller.withIntent(secondIntent).startCommand(0, 2)
+        assertTrue("Expected at least one chunk before pause", chunkLatch.await(5, TimeUnit.SECONDS))
+
+        val pauseDeadline = System.currentTimeMillis() + 10_000L
+        while (DriveTransferService.isRunning() && System.currentTimeMillis() < pauseDeadline) {
+            Thread.sleep(20)
+        }
+        assertFalse(DriveTransferService.isRunning())
+        assertTrue("Expected paused batch to report cancelled=true", DriveTransferService.state.lastResult!!.cancelled)
+        assertTrue("Original file must remain untouched after pause", pauseItem.file.exists())
+
+        transport.onChunkHook = null
+        controller.destroy()
+    }
+
     /** In-process Drive v3 resumable-upload protocol harness for deterministic JVM verification. */
     private class LocalDriveTransport : DriveOffload.DriveTransport {
         val validToken = "valid-access-token"
         private val idSeq = AtomicInteger(1)
         val probeRequests = AtomicInteger(0)
         val failNextChunkResponses = ArrayDeque<Int>()
+        @Volatile var onChunkHook: (() -> Unit)? = null
 
         private data class StoredFile(
             val id: String,
             val name: String,
             val bytes: ByteArray,
+            val parentId: String? = null,
             var trashed: Boolean = false
+        )
+
+        private data class StoredFolder(
+            val id: String,
+            val name: String,
+            val fmPath: String,
+            val parentId: String?
         )
 
         private data class UploadSession(
             val id: String,
             val name: String,
             val totalLength: Long,
+            val parentId: String?,
             val data: ByteArrayOutputStream = ByteArrayOutputStream()
         )
 
         private val files = ConcurrentHashMap<String, StoredFile>()
+        private val folders = ConcurrentHashMap<String, StoredFolder>()
         private val sessions = ConcurrentHashMap<String, UploadSession>()
 
         override fun abortActive() = Unit
 
         fun storedBytes(remoteId: String): ByteArray = files.getValue(remoteId).bytes
+
+        fun storedParent(remoteId: String): String? = files.getValue(remoteId).parentId
+
+        fun folderCount(): Int = folders.size
+
+        fun folderIdByPath(fmPath: String): String? = folders.values.firstOrNull { it.fmPath == fmPath }?.id
 
         fun markTrashed(remoteId: String) {
             files.getValue(remoteId).trashed = true
@@ -376,6 +526,28 @@ class DriveOffloadTest {
                     val id = "remote_file_${idSeq.getAndIncrement()}"
                     DriveOffload.Response(200, JSONObject().put("ids", JSONArray().put(id)).toString(), null, null)
                 }
+                method == "GET" && path == "/drive/v3/files" -> {
+                    val qParam = query.split("&").firstOrNull { it.startsWith("q=") }?.removePrefix("q=").orEmpty()
+                    val decodedQ = URLDecoder.decode(qParam, "UTF-8")
+                    val fmPathMatch = Regex("value='([^']*)'").find(decodedQ)?.groupValues?.get(1)
+                    val parentMatch = Regex("'([^']+)' in parents").find(decodedQ)?.groupValues?.get(1)
+                    val matched = folders.values.filter { f ->
+                        (fmPathMatch == null || f.fmPath == fmPathMatch) &&
+                            (parentMatch == null || f.parentId == parentMatch)
+                    }
+                    val arr = JSONArray()
+                    matched.forEach { arr.put(JSONObject().put("id", it.id).put("name", it.name)) }
+                    DriveOffload.Response(200, JSONObject().put("files", arr).toString(), null, null)
+                }
+                method == "POST" && path == "/drive/v3/files" -> {
+                    val reqJson = JSONObject(payload.toString(Charsets.UTF_8))
+                    val id = "remote_folder_${idSeq.getAndIncrement()}"
+                    val name = reqJson.getString("name")
+                    val fmPath = reqJson.optJSONObject("appProperties")?.optString("fm_path").orEmpty()
+                    val parentId = reqJson.optJSONArray("parents")?.optString(0)?.takeIf { it.isNotEmpty() }
+                    folders[id] = StoredFolder(id, name, fmPath, parentId)
+                    DriveOffload.Response(200, JSONObject().put("id", id).toString(), null, null)
+                }
                 method == "GET" && path.startsWith("/drive/v3/files/") -> {
                     val id = path.removePrefix("/drive/v3/files/")
                     val stored = files[id]
@@ -389,8 +561,9 @@ class DriveOffloadTest {
                         DriveOffload.Response(409, """{"error":{"code":409,"message":"Duplicate ID"}}""", null, null)
                     } else {
                         val total = headers.getValue("X-Upload-Content-Length").toLong()
+                        val parentId = reqJson.optJSONArray("parents")?.optString(0)?.takeIf { it.isNotEmpty() }
                         val sessionId = "sess_${idSeq.getAndIncrement()}"
-                        sessions[sessionId] = UploadSession(id, reqJson.getString("name"), total)
+                        sessions[sessionId] = UploadSession(id, reqJson.getString("name"), total, parentId)
                         DriveOffload.Response(200, "", "https://www.googleapis.com/upload/session/$sessionId", null)
                     }
                 }
@@ -416,7 +589,7 @@ class DriveOffloadTest {
                         )
                     }
                     if (session.totalLength == 0L) {
-                        val stored = StoredFile(session.id, session.name, ByteArray(0))
+                        val stored = StoredFile(session.id, session.name, ByteArray(0), session.parentId)
                         files[session.id] = stored
                         sessions.remove(sessionId)
                         return DriveOffload.Response(200, metaJson(stored), null, null)
@@ -430,8 +603,9 @@ class DriveOffloadTest {
                         return DriveOffload.Response(400, """{"error":{"code":400,"message":"Offset mismatch"}}""", null, null)
                     }
                     session.data.write(payload)
+                    onChunkHook?.invoke()
                     if (session.data.size().toLong() == total) {
-                        val stored = StoredFile(session.id, session.name, session.data.toByteArray())
+                        val stored = StoredFile(session.id, session.name, session.data.toByteArray(), session.parentId)
                         files[session.id] = stored
                         sessions.remove(sessionId)
                         DriveOffload.Response(200, metaJson(stored), null, null)

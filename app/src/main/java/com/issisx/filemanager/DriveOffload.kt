@@ -1,11 +1,13 @@
 package com.issisx.filemanager
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -27,6 +29,8 @@ class DriveOffload(
 
     companion object {
         const val SCOPE = "https://www.googleapis.com/auth/drive.file"
+        const val OFFLOAD_ROOT_FOLDER = "File Manager Offloads"
+        private const val FOLDER_MIME = "application/vnd.google-apps.folder"
         private const val API = "https://www.googleapis.com/drive/v3"
         private const val UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
         private const val FIELDS = "id,name,size,sha256Checksum,trashed,ownedByMe,capabilities(canDownload)"
@@ -359,12 +363,65 @@ class DriveOffload(
     private fun newId(): String =
         id(ok(requestWithRetry("$API/files/generateIds?count=1&space=drive")).getJSONArray("ids").getString(0))
 
-    private fun begin(item: Recovery.Item, remoteId: String): String {
+    private val folderCache = HashMap<String, String>()
+
+    private fun escapeDriveQuery(value: String): String =
+        value.replace("\\", "\\\\").replace("'", "\\'")
+
+    private fun ensureFolder(name: String, pathKey: String, parentId: String?): String {
+        folderCache[pathKey]?.let { return it }
+        val q = buildString {
+            append("mimeType='").append(FOLDER_MIME).append("' and trashed=false")
+            append(" and appProperties has { key='fm_path' and value='").append(escapeDriveQuery(pathKey)).append("' }")
+            if (parentId != null) append(" and '").append(id(parentId)).append("' in parents")
+        }
+        val encoded = URLEncoder.encode(q, "UTF-8")
+        val found = ok(requestWithRetry("$API/files?q=$encoded&spaces=drive&fields=files(id)&pageSize=1"))
+            .optJSONArray("files")
+        if (found != null && found.length() > 0) {
+            val existingId = id(found.getJSONObject(0).getString("id"))
+            folderCache[pathKey] = existingId
+            return existingId
+        }
+        val body = JSONObject()
+            .put("name", name)
+            .put("mimeType", FOLDER_MIME)
+            .put("appProperties", JSONObject().put("fm_path", pathKey))
+        if (parentId != null) body.put("parents", JSONArray().put(id(parentId)))
+        val created = ok(
+            requestWithRetry(
+                url = "$API/files?fields=id",
+                method = "POST",
+                headers = mapOf("Content-Type" to "application/json; charset=UTF-8"),
+                body = body.toString().toByteArray(Charsets.UTF_8)
+            )
+        )
+        val createdId = id(created.getString("id"))
+        folderCache[pathKey] = createdId
+        return createdId
+    }
+
+    private fun resolveDestinationFolder(itemPath: String): String {
+        var currentId = ensureFolder(OFFLOAD_ROOT_FOLDER, "__root__", null)
+        val parentRel = itemPath.substringBeforeLast('/', "")
+        if (parentRel.isEmpty()) return currentId
+        var prefix = ""
+        for (segment in parentRel.split('/').filter { it.isNotEmpty() }) {
+            prefix = if (prefix.isEmpty()) segment else "$prefix/$segment"
+            currentId = ensureFolder(segment, prefix, currentId)
+        }
+        return currentId
+    }
+
+    private fun begin(item: Recovery.Item, remoteId: String, parentFolderId: String? = null): String {
         val meta = JSONObject()
             .put("id", remoteId)
             .put("name", item.file.name)
             .put("description", "File Manager offload. Original relative path: ${item.path}")
             .put("mimeType", "application/octet-stream")
+        if (parentFolderId != null) {
+            meta.put("parents", JSONArray().put(id(parentFolderId)))
+        }
         val r = requestWithRetry(
             url = "$UPLOAD?uploadType=resumable&fields=$FIELDS",
             method = "POST",
@@ -400,7 +457,8 @@ class DriveOffload(
         item: Recovery.Item,
         account: Account,
         progress: (Long, Long) -> Unit,
-        onStatus: ((String) -> Unit)? = null
+        onStatus: ((String) -> Unit)? = null,
+        mirrorFolders: Boolean = false
     ): OffloadJournal.Entry {
         checkActive()
         val sha = hash(root, item) { checkActive() }
@@ -494,8 +552,9 @@ class DriveOffload(
                 uploadLoop@ while (!completed) {
                     checkActive()
                     if (session.isEmpty()) {
+                        val parentFolderId = if (mirrorFolders) resolveDestinationFolder(item.path) else null
                         session = try {
-                            begin(item, entry.remote)
+                            begin(item, entry.remote, parentFolderId)
                         } catch (e: DriveException) {
                             if (e.kind == ErrorKind.CONFLICT) {
                                 val existingMeta = metadata(entry.remote)
@@ -506,7 +565,7 @@ class DriveOffload(
                                 }
                                 entry = entry.copy(remote = newId(), session = "", bytesUploaded = 0L)
                                 journal.save(entry)
-                                begin(item, entry.remote)
+                                begin(item, entry.remote, parentFolderId)
                             } else {
                                 throw e
                             }
@@ -712,7 +771,8 @@ class DriveOffload(
         root: File,
         account: Account,
         items: List<Recovery.Item>,
-        listener: BatchListener = object : BatchListener {}
+        listener: BatchListener = object : BatchListener {},
+        mirrorFolders: Boolean = false
     ): BatchResult {
         val unique = items.distinctBy { it.path }
         val queued = journal.enqueueBatch(account, unique)
@@ -741,7 +801,8 @@ class DriveOffload(
                     progress = { sent, total ->
                         listener.onItemProgress(index, unique.size, item, sent, total, completedBytes + sent, totalBytes)
                     },
-                    onStatus = { msg -> listener.onItemStage(index, unique.size, item, msg) }
+                    onStatus = { msg -> listener.onItemStage(index, unique.size, item, msg) },
+                    mirrorFolders = mirrorFolders
                 )
                 verified++
                 completedBytes += item.bytes
